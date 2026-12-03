@@ -75,7 +75,8 @@ Checked on hardware (gfx1151 - RDNA3.5, the second card this branch has run on; 
   one on a machine that has none (`nrvk.hpp`, `linux/test/vkrun.hpp`, `wmma_rate`), so a run on an APU
   needs no `NR_GPU`; `NR_GPU` still picks a device by index. `build_int4.sh` keeps the packaged weights
   generator static and refuses to build it without a static libc unless `NR_INT4_HELPER_DYNAMIC=1` is set
-  for a local build.
+  for a local build. Both paths were checked on gfx1151: the base check passes exact with `NR_GPU` unset,
+  and without the variable the int4 build stops with the two explanation lines and no linker noise.
 
 **The goldens were re-recorded in `e8d84e4`**, and why: they predate the 0.0.8 merge (`a2b4ede`), which
 removed `RuntimeConfig::native_compose` and the `runtime_transfer` compose pass and made the post block's
