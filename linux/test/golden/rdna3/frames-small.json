@@ -1,17 +1,17 @@
 {
  "1080p": {
-  "sha256": "6ed0a25423e3d497508eee63313ae3d39a1ac53929ba5f387bb3f87aa58c13ef",
-  "psnr_nvidia": 49.36,
-  "ssim_nvidia": 0.99707
+  "sha256": "d52cfab95df3a49bcb0805874621ad6446e079709993aa59640c1d59c3aef37a",
+  "psnr_nvidia": 49.43,
+  "ssim_nvidia": 0.99708
  },
  "1440p": {
-  "sha256": "0a9c1835155a54eab82ab89a069f20b7b8aecdd5a6d83046bdcd4908dae07fa8",
-  "psnr_nvidia": 49.45,
-  "ssim_nvidia": 0.99684
+  "sha256": "0143cf81263ecb74bd90b7ce4229bd69a509852afe0ea0870fad65f5863509a8",
+  "psnr_nvidia": 49.55,
+  "ssim_nvidia": 0.99685
  },
  "4k": {
-  "sha256": "fdb4a1b3f3788ee370fd10216fda4a5ef93caf2ffb11c6c304df4d2da442d8fa",
-  "psnr_nvidia": 50.58,
-  "ssim_nvidia": 0.99713
+  "sha256": "9e24fa136a5816490d6b011d4ecf06429fb9be7fab7330ed0113d255bb197cd8",
+  "psnr_nvidia": 50.62,
+  "ssim_nvidia": 0.99714
  }
 }
