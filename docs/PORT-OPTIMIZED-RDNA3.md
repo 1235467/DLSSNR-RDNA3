@@ -76,8 +76,9 @@ needs the same VGPR check as `NR_VOMERGE`, but the gain is larger - it removes w
 
 ## What survives on RDNA3
 
-Three effects move the percentage away from RDNA4's 12.7 % (5.60 -> 4.20 ms at 1080p, 21.89 -> 16.90 ms
-at 4K):
+Three effects move the percentage away from RDNA4's, which for the four kernels alone (its Quality level)
+is 5.60 -> 4.89 ms at 1080p, 9.70 -> 8.44 at 1440p and 21.89 -> 18.77 at 4K: 12.7 to 14.3 %. (The int4
+tiers take that to about 23 %: 5.60 -> 4.20, 21.89 -> 16.90.)
 
 - **VALU savings shrink by the frame-time ratio.** The RDNA3 frame is about 2.6 times RDNA4's (56 ms
   against 21.9 ms at 4K), so the same absolute VALU saving is a 2.6 times smaller share. `NR_SACT` is
@@ -86,14 +87,16 @@ at 4K):
   removing MMAs (`NR_FIXP`, `NR_CONSTH`) saves more wall time per multiply than on RDNA4. `NR_VOMERGE`
   is in between: one projection a layer, with a register risk.
 - **The overlays are tuned for RDNA4.** The optimized int4 overlay builds the C=256 Swin runs with
-  `NR_EXPAND_GROUP=2`; this branch's int4 port measured that group at 1 for its own network. Every
+  `NR_EXPAND_GROUP=2`; this branch's int4 network uses 1 there, because an f16 fragment is twice an FP8 one
+  and the wider group spilled (700 scratch instructions remain in the two 256-thread runs as it is). Every
   affected pipeline (the C=32/64/128/256 families, `attn`, the ViT GEMMs) needs its own tile-shape pass,
   and tile shapes are where this branch's time went.
 
 Expectation, to be measured rather than assumed: **5 to 8 % of the RDNA3 frame** for the four together,
 with the split shifted toward `NR_CONSTH` and `NR_FIXP`. For scale, the 4K frame is 56 ms: 9.6 ms C=256,
-8.6 C=128, 8.0 C=64, 17.5 C=32 and the image blocks, 11 ViT/C=512. `NR_SACT` reaches about 43 ms of that
-(the Swin MLPs), `NR_FIXP` three decoder layers of the 17.5 ms, `NR_CONSTH` part of the 11 ms.
+8.6 C=128, 8.0 C=64, 17.5 C=32 and the image blocks, 11 ViT/C=512. `NR_SACT` reaches up to about 43 ms of that
+(the four Swin run families; the pre block keeps its own activation), `NR_FIXP` three decoder layers of
+the 17.5 ms, `NR_CONSTH` part of the 11 ms.
 
 ## The int4 tiers (Optimized layers Balanced / Performance / Ultra Performance)
 
