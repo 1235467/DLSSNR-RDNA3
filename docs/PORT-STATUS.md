@@ -40,7 +40,8 @@ networks it has.
   the base network's by design).
 - **CC_SILVER_AARDWOLD_OPTIMIZED** and its four levels on RDNA3. Needs `pipelines-optimized.json`,
   `-performance.json`, `-ultra.json` and an int4 overlay for `rdna3/`, the same shader work as above plus
-  `NR_CONSTH`, and new goldens.
+  `NR_CONSTH`, and new goldens. What each kernel costs and how much of the speed survives on RDNA3:
+  [PORT-OPTIMIZED-RDNA3.md](PORT-OPTIMIZED-RDNA3.md).
 - **The Windows RDNA3 support** (upstream's ACO records, #26). `windows/` is upstream's tree, carried by the
   merge as upstream ships it; this branch's RDNA3 port is Linux-only and does not build it.
 
