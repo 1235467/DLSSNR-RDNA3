@@ -1,6 +1,6 @@
 # Port status: upstream 0.0.9 on RDNA3
 
-As of 2026-11-25. What of the upstream project
+As of 2026-12-03. What of the upstream project
 ([mochizuki0323/DLSSNR-AMD](https://gitlab.com/mochizuki0323/DLSSNR-AMD)) is in this branch, what is not,
 and what has and has not been checked on hardware.
 
@@ -63,14 +63,24 @@ Checked here (Linux x86_64, no GPU in the build environment):
 - The host compiles for rdna3 and rdna4, with and without `NR_INT4`, and the native test binaries
   (`run_frame`, `nr_graph`, the e4m3 tests, `wmma_half_probe`, `int4_pipelines`) compile.
 
-Not checked here (needs the card and a model extracted from `nvngx_dlssnr.dll`):
+Checked on hardware (gfx1151 - RDNA3.5, the second card this branch has run on; Mesa 26.3.0, A/B on 26.2.2):
 
-- `python3 linux/test/check_rdna3.py --model CC_SILVER_AARDWOLD.bin` must be **EXACT**. The network's
-  arithmetic did not change, so any difference is a bug in the merge, not a new golden.
-- `python3 linux/test/check_rdna3_int4.py --model CC_SILVER_AARDWOLD.bin` must be **EXACT** for the same
-  reason; it also rebuilds `dlssnr-int4.bin` and checks its SHA-256, which is how the install-time
-  generator is verified.
-- `python3 linux/test/check_rdna3_small.py --model CC_SMALL_FP8.bin` must be **EXACT**.
+- All three checks PASS **exact**: base 45.62 / 47.93 / 49.11 dB vs NVIDIA (engine path 50.42, ok), int4
+  41.97 / 43.44 / 43.64, small 49.43 / 49.55 / 50.62. The e4m3 quantiser and rounding probes pass over
+  every input, `wmma_half_probe` answers the same as gfx1100 (0 of 1024 elements differ), every network
+  layer hash is identical to the goldens', and the int4 weights rebuild to the shipped SHA-256.
+- The 0.0.9 merge is output-neutral: raw output bytes are identical to `a2b4ede` (the branch before it)
+  on base 1080p/1440p/4K, int4 1080p and small 1080p.
+
+**The goldens were re-recorded in `e8d84e4`**, and why: they predate the 0.0.8 merge (`a2b4ede`), which
+removed `RuntimeConfig::native_compose` and the `runtime_transfer` compose pass and made the post block's
+fused compose the only path. That is a compose change, not a network one - every layer hash was identical
+before and after - and the fused path is 0.02 to 0.22 dB closer to NVIDIA on all three networks. Bisected
+on the card: everything through `aa39228` matches the old goldens, `a2b4ede` is the first commit that
+differs, and `native_compose=true` at `aa39228` reproduces it bit for bit.
+
+Still not checked:
+
 - `install.sh` with a real DLL: the int4 weights are made and match `dlssnr-int4.bin.sha256`, and the
   networks the installer lists match what the package has.
 - The Style grade against NVIDIA's Natural and Cinematic frames (the RDNA4 port scored 49 dB; the RDNA3
