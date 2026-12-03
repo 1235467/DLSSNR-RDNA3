@@ -1,5 +1,5 @@
 // Creates every int4 pipeline of an int4 network directory (the g_<name>.spv that have a g_<name>.spv.iu4 marker)
-// on the first discrete GPU, with the WMMA rewrite of nrvk.hpp, and prints how many WMMAs each rewrote. A pipeline is
+// on the first discrete GPU or the integrated one, with the WMMA rewrite of nrvk.hpp, and prints how many WMMAs each rewrote. A pipeline is
 // made when a frame first needs it, so a frame leaves untested the ones the persistent kernels replace; this does not.
 //   int4_pipelines <int4 shaders dir>
 #include "nrvk.hpp"

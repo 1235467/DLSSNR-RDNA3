@@ -1,6 +1,7 @@
 // run_frame <root> <in.rgba8> <width> <height> <out.rgba8> [timed passes]
 //
-// One network pass through nr::Runtime on the first discrete GPU, the way a game calls it: an
+// One network pass through nr::Runtime on the first discrete GPU (the integrated one on a machine with
+// no discrete card), the way a game calls it: an
 // 8-bit RGBA frame in, the defaults of nr::Controls, an 8-bit frame out. <root> holds
 // dlssnr-amd/{shaders,CC_SILVER_AARDWOLD.bin} (the installed layout). The saved output is the second pass,
 // on a re-uploaded input, so the cold first pass (pipeline compilation) is never compared.

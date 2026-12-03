@@ -134,18 +134,31 @@ struct Context {
         NRVK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
         std::vector<VkPhysicalDevice> devices(count);
         NRVK_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
+        // RDNA3: the first AMD discrete GPU; a machine that has none (an APU - gfx1151 and the other RDNA3
+        // iGPUs, a laptop without a discrete card) has no other choice, so its integrated GPU is the right one.
+        // NR_GPU overrides with a device index either way.
         const char* forced = getenv("NR_GPU");
+        VkPhysicalDevice integrated{};
+        VkPhysicalDeviceProperties integrated_props{};
         for (uint32_t i = 0; i < count; ++i) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(devices[i], &p);
-            const bool want = forced ? (i == uint32_t(atoi(forced)))
-                                     : (p.vendorID == 0x1002 && (NR_ARCH_RDNA3 ? p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
-                                                                   : p.deviceID == 0x7550));
+            bool want = false;
+            if (forced) want = i == uint32_t(atoi(forced));
+#if NR_ARCH_RDNA3
+            else if (p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                if (!integrated) { integrated = devices[i]; integrated_props = p; }
+                continue;
+            } else want = p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+#else
+            else want = p.vendorID == 0x1002 && p.deviceID == 0x7550;
+#endif
             if (!want) continue;
             if (physical) throw std::runtime_error("more than one candidate GPU; set NR_GPU");
             physical = devices[i];
             gpu_name = p.deviceName;
         }
+        if (!physical && integrated) { physical = integrated; gpu_name = integrated_props.deviceName; }
         if (!physical) throw std::runtime_error(NR_ARCH_RDNA3 ? "no AMD GPU found; set NR_GPU"
                                                               : "RX 9070 XT (1002:7550) not found; set NR_GPU");
 

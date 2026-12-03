@@ -1,4 +1,4 @@
-// Matrix throughput of the first discrete GPU: 16x16x16 cooperative-matrix multiply-adds in f16 (f32 accumulator)
+// Matrix throughput of the first discrete GPU (or the integrated one, on a machine with no discrete card): 16x16x16 cooperative-matrix multiply-adds in f16 (f32 accumulator)
 // and int8 (int32 accumulator). run.sh builds the four shaders this loads (f1, f2: f16 with 5000 and 20000 loop
 // iterations; i1, i2: the same in int8) and this program. Each pass is timed from the host, including pipeline
 // creation, so the rate comes from the difference between the two loop lengths, which cancels that cost.

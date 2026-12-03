@@ -71,6 +71,11 @@ Checked on hardware (gfx1151 - RDNA3.5, the second card this branch has run on; 
   layer hash is identical to the goldens', and the int4 weights rebuild to the shipped SHA-256.
 - The 0.0.9 merge is output-neutral: raw output bytes are identical to `a2b4ede` (the branch before it)
   on base 1080p/1440p/4K, int4 1080p and small 1080p.
+- The checks, the microbenchmarks and `nr::Context` select the first discrete AMD GPU, and the integrated
+  one on a machine that has none (`nrvk.hpp`, `linux/test/vkrun.hpp`, `wmma_rate`), so a run on an APU
+  needs no `NR_GPU`; `NR_GPU` still picks a device by index. `build_int4.sh` keeps the packaged weights
+  generator static and refuses to build it without a static libc unless `NR_INT4_HELPER_DYNAMIC=1` is set
+  for a local build.
 
 **The goldens were re-recorded in `e8d84e4`**, and why: they predate the 0.0.8 merge (`a2b4ede`), which
 removed `RuntimeConfig::native_compose` and the `runtime_transfer` compose pass and made the post block's

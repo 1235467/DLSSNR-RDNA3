@@ -11,6 +11,8 @@ static Ctx mk(){
  VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ic.pApplicationInfo=&ai; vkCreateInstance(&ic,0,&c.inst);
  uint32_t n=0; vkEnumeratePhysicalDevices(c.inst,&n,0); std::vector<VkPhysicalDevice> pd(n); vkEnumeratePhysicalDevices(c.inst,&n,pd.data());
  for(auto d:pd){VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d,&p); if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)c.gpu=d;}
+ // An APU with no discrete card (gfx1151): take its integrated GPU - the only GPU there is.
+ if(!c.gpu) for(auto d:pd){VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(d,&p); if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU){c.gpu=d;break;}}
  float q=1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueCount=1;qi.pQueuePriorities=&q;
  uint32_t qn=0; vkGetPhysicalDeviceQueueFamilyProperties(c.gpu,&qn,0); std::vector<VkQueueFamilyProperties> qp(qn); vkGetPhysicalDeviceQueueFamilyProperties(c.gpu,&qn,qp.data());
  for(uint32_t i=0;i<qn;i++) if(qp[i].queueFlags&VK_QUEUE_COMPUTE_BIT){qi.queueFamilyIndex=i;break;} c.qf=qi.queueFamilyIndex;

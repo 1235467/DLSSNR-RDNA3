@@ -25,6 +25,8 @@ static Device make_device() {
     uint32_t n = 0; vkEnumeratePhysicalDevices(d.instance, &n, nullptr);
     std::vector<VkPhysicalDevice> all(n); vkEnumeratePhysicalDevices(d.instance, &n, all.data());
     for (auto g : all) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(g, &p); if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) d.gpu = g; }
+    // An APU with no discrete card (gfx1151): measure its integrated GPU.
+    if (!d.gpu) for (auto g : all) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(g, &p); if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { d.gpu = g; break; } }
     uint32_t qn = 0; vkGetPhysicalDeviceQueueFamilyProperties(d.gpu, &qn, nullptr);
     std::vector<VkQueueFamilyProperties> qp(qn); vkGetPhysicalDeviceQueueFamilyProperties(d.gpu, &qn, qp.data());
     for (uint32_t i = 0; i < qn; ++i) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { d.family = i; break; }

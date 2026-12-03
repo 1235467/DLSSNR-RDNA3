@@ -62,11 +62,24 @@ fi
 inc=(-Itoolchain/Vulkan-Headers/include -Ilinux/src -Ilinux/src/core -Ilinux/src/layer -I"$out/gen")
 g++ -std=c++17 -O2 -w -DNR_INT4=1 "${inc[@]}" "${NR_PRODUCT_DEFINES[@]}" -c linux/src/tools/nr_int4_weights.cpp -o "$out/gen/gen.o"
 g++ -std=c++17 -O2 -w -DNR_INT4=1 "${inc[@]}" "${NR_PRODUCT_DEFINES[@]}" -c linux/src/core/nr_native_plan.cpp -o "$out/gen/plan.o"
-syms=$({ g++ -static -o /dev/null "$out/gen/gen.o" "$out/gen/plan.o" -lpthread 2>&1 || true; } |
+# The generator goes into the package, so it is static: it must not depend on the user's libc. A machine without a
+# static libc (NixOS) can still make one for local use with NR_INT4_HELPER_DYNAMIC=1; the package's stays static, and
+# the build says which one it made.
+static=(-static)
+if ! printf 'int main(){}\n' | g++ -static -x c++ - -o /dev/null 2>/dev/null; then
+    if [[ "${NR_INT4_HELPER_DYNAMIC:-0}" != 1 ]]; then
+        echo "no static libc on this machine, and the package's dlssnr-int4-weights has to be static." >&2
+        echo "Install one, or set NR_INT4_HELPER_DYNAMIC=1 to build a dynamic one for this machine only." >&2
+        exit 1
+    fi
+    static=()
+    echo "note: NR_INT4_HELPER_DYNAMIC=1: dlssnr-int4-weights is dynamic; do not package it" >&2
+fi
+syms=$({ g++ "${static[@]}" -o /dev/null "$out/gen/gen.o" "$out/gen/plan.o" -lpthread 2>&1 || true; } |
        grep -o "undefined reference to .vk[A-Za-z0-9_]*" | sed "s/.*to .//" | sort -u)
 { echo "#include <stdlib.h>"; for s in $syms; do echo "void $s(void) { abort(); }"; done; } > "$out/gen/vkstub.c"
 gcc -O2 -c "$out/gen/vkstub.c" -o "$out/gen/vkstub.o"
-g++ -static -O2 "$out/gen/gen.o" "$out/gen/plan.o" "$out/gen/vkstub.o" -lpthread -o "$out/dlssnr-int4-weights"
+g++ "${static[@]}" -O2 "$out/gen/gen.o" "$out/gen/plan.o" "$out/gen/vkstub.o" -lpthread -o "$out/dlssnr-int4-weights"
 strip "$out/dlssnr-int4-weights"
 
 d="$out/data"
