@@ -6,7 +6,8 @@ Everything in the [main README](README.md) that is not about the card still appl
 warnings: this is an early project, do not use it in online games with anti-cheat, and it comes
 without warranty.
 
-- **Tested only on an RX 7900 XTX** (Mesa 26.2.3, RADV). Other RDNA3 cards should work and are untested.
+- **Tested on an RX 7900 XTX** (Mesa 26.2.3, RADV) and on a Radeon 8060S (gfx1151, Mesa 26.3.0; see
+  [What it costs](#what-it-costs)). Other RDNA3 cards should work and are untested.
 - Verified on single frames against NVIDIA's own output, with the frames and settings of
   [docs/ngx-verification](docs/ngx-verification/NGX-VERIFICATION.md): 45.47 dB at 1080p, 47.71 dB at
   1440p and 49.02 dB at 4K, against 45.56, 47.99 and 49.06 dB for the RDNA4 build. Moving sequences
@@ -66,6 +67,23 @@ of the full-resolution output are kept and fine texture is slightly softer. The 
 
 The matrix work itself is about 38 ms at 4K. Native 4K at a playable frame rate is
 out of reach on this card with this network; a model resolution of 50 % or lower is the setting to use.
+
+### On a Radeon 8060S (Strix Halo)
+
+The branch also runs on an 8060S, the integrated GPU of the Ryzen AI MAX+ 395 (gfx1151, Mesa 26.3.0,
+power profile `auto`), both networks unchanged. Times per frame are medians of ten runs a model, twenty
+seconds apart with an idle GPU before each (`--perf 50`):
+
+| | 1080p | 1440p | 4K |
+| --- | --- | --- | --- |
+| `CC_SILVER_AARDWOLD` | 48.1 ms | 86.9 ms | 205.9 ms |
+| `CC_SMALL_FP8` | 28.6 ms | 46.8 ms | 110.8 ms |
+
+Run-to-run standard deviation is 0.7 to 1.8 ms (0.8 to 3.2 %). The first run from idle is 5 % faster at
+1080p, 4 % at 1440p and 2 % at 4K than the warm runs; after the first five runs the starting temperature
+stays at 53 to 55 °C and the times no longer drift systematically. The clock stays at 1.9 to 2.1 GHz of
+the 2.9 GHz ceiling while the card reaches 81 to 91 °C, so expect the times to move with the cooling and
+the power limit of the machine. All twenty runs were EXACT against the goldens.
 
 ## Companion project
 
