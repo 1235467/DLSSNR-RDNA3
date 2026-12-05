@@ -1443,8 +1443,8 @@ void main() {
             const bool upper = lane >= 16u;
             for (int n = 0; n < 4; ++n)
                 for (int c = 0; c < 8; c += 2) {
-                    const f16vec2 mine = nr_quant_pair(f16vec2(NR_F16(lg[n][c] * inv),
-                                                               NR_F16(lg[n][c + 1] * inv)));
+                    const f16vec2 mine = nr_e4m3_round_pair_noclamp(f16vec2(NR_F16(lg[n][c] * inv),
+                                                                            NR_F16(lg[n][c + 1] * inv)));
                     const f16vec2 other = unpackFloat2x16(subgroupShuffleXor(packFloat2x16(mine), 16u));
                     const f16vec2 even = upper ? other : mine;   // rows 2c, 2c+2
                     const f16vec2 odd  = upper ? mine : other;   // rows 2c+1, 2c+3

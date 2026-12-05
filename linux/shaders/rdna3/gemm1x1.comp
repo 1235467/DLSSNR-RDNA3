@@ -1257,8 +1257,9 @@ void nr_finish_qkv_pair(NR_FRAG_ACC a, NR_FRAG_ACC b, uint tok0, uint ch0, uint 
             }
 #endif
         }
-        out0[c]=nr_quant_e4m3(x.x); out0[c+1]=nr_quant_e4m3(x.y);
-        out1[c]=nr_quant_e4m3(y.x); out1[c+1]=nr_quant_e4m3(y.y);
+        const f16vec2 qx = nr_e4m3_round_pair(x), qy = nr_e4m3_round_pair(y);
+        out0[c] = qx.x; out0[c+1] = qx.y;
+        out1[c] = qy.x; out1[c+1] = qy.y;
     }
     uint tile=((tok0/16u)*(pc.N/16u)+ch0/16u)*256u;
     NR_STORE_ACC(out0,act_e4m3,pc.o_off+tile,16u);

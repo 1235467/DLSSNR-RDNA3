@@ -542,7 +542,7 @@ void main() {
                 // v_pk_max/min_f16); each element rounds exactly as the scalar form.
                 for (int c = 0; c < 8; c += 2) {
                     const f16vec2 p = f16vec2(NR_F16(ctx[b][n][c]), NR_F16(ctx[b][n][c + 1])) * f16vec2(inv);
-                    const fe4m3vec2 e = nr_quant_pair(clamp(p, f16vec2(-448.0hf), f16vec2(448.0hf)));
+                    const fe4m3vec2 e = nr_e4m3_round_pair_noclamp(clamp(p, f16vec2(-448.0hf), f16vec2(448.0hf)));
                     qv[c] = e.x; qv[c + 1] = e.y;
                 }
 #else
@@ -714,8 +714,7 @@ void main() {
 #endif
                 f16vec2 pp = nr_vit_exp2(a) * NR_F16(kmask);
 #if NR_VQP
-                pp = f16vec2(nr_quant_e4m3(pp.x * NR_F16(ps)),
-                             nr_quant_e4m3(pp.y * NR_F16(ps)));
+                pp = nr_e4m3_round_pair(pp * f16vec2(NR_F16(ps)));
 #endif
                 pv[c >> 1] = pp;
                 ph[c] = pp.x; ph[c+1] = pp.y;

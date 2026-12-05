@@ -2244,7 +2244,7 @@
                     // split).
                     // On an FP8 part NR_PROB_BOUNDED took the bare convert, which for these bounded
                     // probabilities is the same rounding; here it is the quantiser either way.
-                    fe4m3vec2 q = nr_quant_pair(NR_N2_P(x, y));
+                    fe4m3vec2 q = nr_e4m3_round_pair_noclamp(NR_N2_P(x, y));
                     NR_OPPUT(pb[m][j], 2 * c, q)
                 }
         }
