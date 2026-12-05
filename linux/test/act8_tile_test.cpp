@@ -41,7 +41,10 @@ int main(int argc, char** argv) {
                                 mkbuf(ctx, 32 * 16 * 2), mkbuf(ctx, 32 * 16 * 2),  // 4,5 A
                                 mkbuf(ctx, 32 * 16 * 2), mkbuf(ctx, 32 * 16 * 2),  // 6,7 B
                                 mkbuf(ctx, 256 * 4),  // 8 acc_rt
-                                mkbuf(ctx, 256 * 4)};  // 9 vals32
+                                mkbuf(ctx, 256 * 4),  // 9 vals32
+                                mkbuf(ctx, 256 * 2),  // 10 acc16_ref
+                                mkbuf(ctx, 256),      // 11 acc16_u8
+                                mkbuf(ctx, 256 * 2)};  // 12 acc16_rt
     uint8_t* codes = static_cast<uint8_t*>(buffers[0].p);
     uint16_t* vals = static_cast<uint16_t*>(buffers[1].p);
     for (int i = 0; i < 256; ++i) {
@@ -53,6 +56,9 @@ int main(int argc, char** argv) {
     std::memset(buffers[2].p, 0, buffers[2].n);
     std::memset(buffers[3].p, 0, buffers[3].n);
     std::memset(buffers[8].p, 0, buffers[8].n);
+    std::memset(buffers[10].p, 0, buffers[10].n);
+    std::memset(buffers[11].p, 0, buffers[11].n);
+    std::memset(buffers[12].p, 0, buffers[12].n);
     run(ctx, argv[1], buffers, 1);
 
     const uint16_t* a_ref = static_cast<const uint16_t*>(buffers[4].p);
@@ -63,7 +69,11 @@ int main(int argc, char** argv) {
     const uint8_t* acc_u8 = static_cast<const uint8_t*>(buffers[3].p);
     const float* acc_rt = static_cast<const float*>(buffers[8].p);
 
-    long a_diff = 0, b_diff = 0, store_diff = 0, rt_diff = 0;
+    const uint16_t* a16_ref = static_cast<const uint16_t*>(buffers[10].p);
+    const uint8_t* a16_u8 = static_cast<const uint8_t*>(buffers[11].p);
+    const uint16_t* a16_rt = static_cast<const uint16_t*>(buffers[12].p);
+
+    long a_diff = 0, b_diff = 0, store_diff = 0, rt_diff = 0, s16_diff = 0, r16_diff = 0;
     for (int i = 0; i < 32 * 16; ++i) {
         a_diff += a_ref[i] != a_cand[i];
         b_diff += b_ref[i] != b_cand[i];
@@ -74,10 +84,16 @@ int main(int argc, char** argv) {
     }
     long nonzero = 0;
     for (int i = 0; i < 256; ++i) nonzero += acc_ref[i] != 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        s16_diff += a16_ref[i] != e4m3_to_f16(a16_u8[i]);
+        r16_diff += a16_ref[i] != a16_rt[i];
+    }
+    std::printf("act8 tile f16 acc: stored %ld of 256 differ; round trip %ld of 256 differ\n",
+                s16_diff, r16_diff);
     std::printf("act8 tile: A %ld of 512 differ; B %ld of 512 differ; "
                 "acc stored %ld of 256 differ; acc round trip %ld of 256 differ\n",
                 a_diff, b_diff, store_diff, rt_diff);
     std::printf("act8 tile: %ld of 256 accumulator values nonzero (a run on an empty tile would "
                 "compare zeros to zeros)\n", nonzero);
-    return (a_diff || b_diff || store_diff || rt_diff || nonzero < 128) != 0;
+    return (a_diff || b_diff || store_diff || rt_diff || s16_diff || r16_diff || nonzero < 128) != 0;
 }

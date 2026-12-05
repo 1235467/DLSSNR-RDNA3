@@ -36,4 +36,24 @@
     const uint nr_a8h = gl_SubgroupInvocationID >> 4; \
     for (int nr_a8c = 0; nr_a8c < 8; ++nr_a8c) \
         (frag)[nr_a8c] = NR_A8_GET(arr, (off) + nr_a8r * uint(stride) + nr_a8h + 2u * uint(nr_a8c)); }
+
+// The f16 accumulator (NR_FRAG_ACC16) keeps its own pair: its component-to-coordinate map is a
+// property of the hardware's fragment layout for that type, and is not assumed to match the f32
+// one (act8_tile_test checks both).
+#define NR_A8_STORE_ACC16_COL(frag, arr, off, stride) { \
+    const uint nr_a8r = gl_SubgroupInvocationID & 15u; \
+    const uint nr_a8h = gl_SubgroupInvocationID >> 4; \
+    for (int nr_a8c = 0; nr_a8c < 8; ++nr_a8c) \
+        NR_A8_SET(arr, (off) + nr_a8r * uint(stride) + nr_a8h + 2u * uint(nr_a8c), (frag)[nr_a8c]); }
+
+#define NR_A8_LOAD_ACC16_COL(frag, arr, off, stride) { \
+    const uint nr_a8r = gl_SubgroupInvocationID & 15u; \
+    const uint nr_a8h = gl_SubgroupInvocationID >> 4; \
+    for (int nr_a8c = 0; nr_a8c < 8; ++nr_a8c) \
+        (frag)[nr_a8c] = NR_A8_GET(arr, (off) + nr_a8r * uint(stride) + nr_a8h + 2u * uint(nr_a8c)); }
+
+// Four consecutive code bytes as the f16vec4 the fe4m3vec4 views carry (the byte form of
+// `blend_e4m3x4[i]`).
+#define NR_A8_GET4(arr, off) f16vec4(NR_A8_GET(arr, (off)), NR_A8_GET(arr, (off) + 1u), \
+                                     NR_A8_GET(arr, (off) + 2u), NR_A8_GET(arr, (off) + 3u))
 #endif

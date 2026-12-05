@@ -1535,6 +1535,30 @@ layout(local_size_x = NR_THREADS) in;
 layout(set = 0, binding = 0, std430) coherent buffer ActE4M3 { NR_E4M3 act_e4m3[]; };
 #else
 layout(set = 0, binding = 0, std430) NR_COH    buffer ActE4M3 { NR_E4M3 act_e4m3[]; };
+#ifndef NR_ACT8
+#define NR_ACT8 0
+#endif
+#if NR_ACT8
+#include "act8.glsl"
+// NR_ACT8: the same activation arena as binding 0, addressed as e4m3 code bytes. A plain C=32
+// layer holds its input (pc.in8) and output (pc.out8) tensor one byte an element; the layers on
+// either side of a pre/post/dsp/fusedup boundary stay two-byte f16.
+layout(set = 0, binding = 16 + 0, std430) coherent buffer ActS8 { uint8_t act8[]; };
+#endif
+#endif
+// A C=32 tensor read four codes at a time. Defined for every pipeline, because fswin_body.glsl is
+// shared and the non-NR_ACT8 bodies have no `act8` at all; the branch is inside the macro body.
+#if NR_ACT8
+#define NR_A8_SKIP4(o)  NR_A8_GET4(act8, (o))
+#else
+#define NR_A8_SKIP4(o)  blend_e4m3x4[(o) / 4u]
+#endif
+// The post block's "previous" tensor is C=32 too; the fused upsample's is C=64 and keeps the f16
+// view.
+#if NR_ACT8 && defined(NR_FUSED_IMAGE_OUTPUT)
+#define NR_A8_PADDR4(o) NR_A8_GET4(act8, (o))
+#else
+#define NR_A8_PADDR4(o) blend_e4m3x4[(o) / 4u]
 #endif
 layout(set = 0, binding = 1, std430) NR_COH    buffer ActF16  { NR_F16  act_f16[]; };
 layout(set = 0, binding = 2, std430) readonly buffer WgtE4M3 { NR_E4M3 wgt_e4m3[]; };

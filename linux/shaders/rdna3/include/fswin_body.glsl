@@ -418,7 +418,7 @@
             for (int k = 0; k < NR_CF; ++k) {
                 const uint nr_stile = (uint(nr_ry0) + (uint(m) >> 1u)) * nr_stw + uint(nr_rx0) + (uint(m) & 1u);
                 const uint saddr = pc.blend_s_off + (nr_stile * uint(NR_CF) + uint(k)) * 256u + nr_slot * 16u + rbase;
-                const fe4m3vec4 sv4[2] = {blend_e4m3x4[saddr / 4u], blend_e4m3x4[saddr / 4u + 1u]};
+                const fe4m3vec4 sv4[2] = {blend_e4m3x4[saddr/4u], blend_e4m3x4[saddr/4u+1u]};
                 const uint nr_sup = (gl_SubgroupInvocationID & 0x1Au) | (uint(m) & 1u) | ((uint(m) >> 1u) << 2u);
                 for (int j = 0; j < 8; j += 2) {
                     const uint ch = uint(k) * 16u + rbase + uint(j);
@@ -620,7 +620,7 @@
                 // a store behind a condition that is never true keeps this
                 // a scalar branch; flattened, it was four v_cndmask a fragment.
                 for (int j=0;j<NR_XH_N;++j) xh[m][k][j]=NR_F16(0.0);
-                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off] = NR_E4M3(0.0);
+                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off & ~3u] = NR_E4M3(0.0);
             }
 #else
                 for (int j=0;j<NR_XH_N;++j) xh[m][k][j]=NR_F16(0.0);
@@ -637,6 +637,9 @@
                 NR_OPPUT(xb[m][k], j, q)
             }
 #else
+#if NR_ACT8
+            if ((pc.o_off & 1u) != 0u) { NR_A8_LOAD16(xb[m][k], act8, tbase[m] + uint(k) * 256u) } else
+#endif
             NR_LOAD_B(xb[m][k], act_e4m3, tbase[m] + uint(k) * 256u, 16u);
 #endif
 #if NR_IMAGE
@@ -647,7 +650,7 @@
 #if NR_OOB_NOFLAT
             {
                 for(int j=0;j<16;++j)xb[m][k][j]=NR_E4M3(0.0);
-                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off] = NR_E4M3(0.0);
+                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off & ~3u] = NR_E4M3(0.0);
             }
 #else
                 for(int j=0;j<16;++j)xb[m][k][j]=NR_E4M3(0.0);
@@ -3116,8 +3119,13 @@
             // `tile_blocked`'s `(r%16)*16 + (k%16)`.
 #if NR_IMAGE
             if (!NR_TOOB((tok0 + uint(m) * 16u) / 16u))
+#if NR_ACT8
+            if ((pc.o_off & 2u) != 0u) { NR_A8_STORE_ACC16_COL(of, act8,
+                             (pc.o_off & ~3u) + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
+                             + uint(n) * 256u, 16u) } else
+#endif
             NR_STORE_ACC_COL(of, act_e4m3,
-                             pc.o_off + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
+                             (pc.o_off & ~3u) + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
                              + uint(n) * 256u, 16u);
 #else
             NR_STORE_ACC_COL(of, act_e4m3, pc.o_off + wbase
@@ -3198,7 +3206,7 @@
                 const uint pixel = linear % (pc.ds_crow * pc.ds_rows);
                 sdx = pixel % pc.ds_crow; sdy = pixel / pc.ds_crow;
 #if NR_DS_ID_NOFLAT
-                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off] = NR_E4M3(0.0);
+                if (gl_NumWorkGroups.x == 0xffffffffu) act_e4m3[pc.o_off & ~3u] = NR_E4M3(0.0);
 #endif
             }
 #else

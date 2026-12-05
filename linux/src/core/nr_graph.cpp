@@ -1029,11 +1029,21 @@ Shape shape_of(const Step& s) {
 }
 
 // ---- push constants, one per family --------------------------------------
+// NR_ACT8: which activation keys are one e4m3 code a byte. A key is byte only when its writer is a
+// plain C=32 layer and every reader we can see is one too. Anything not fully enumerated stays
+// f16: an unseen consumer (a skip the descriptor wires to a C=64 body) would read the twin and
+// would see bytes written as if they were f16.
+static std::map<int, int> g_key_writer;              // key -> 1 if written by a plain C=32 layer
+static std::map<int, std::pair<int, int>> g_key_read; // key -> (plain C=32 readers, other readers)
+static std::map<int, bool> g_act8_key;               // key -> byte (the table the shader sees)
 struct PushFSwin {
     uint32_t x_off, o_off, e_off, ct_off, qkv_off, op_off, b_off, rs_off, ars_off, s_off;
     uint32_t rsd_off, ard_off, mid_off, tiles_x, tiles_y;
     int32_t shift, shift_y;
     uint32_t pool_off, pool_tiles_x, pool_tiles_y;
+    // NR_ACT8 (C=32 layers only) rides in o_off's low two bits: every arena offset is 256-byte
+    // aligned, so bit 0 is "the input tensor is one e4m3 code byte an element" and bit 1 the same
+    // for the output. Real users mask with ~3u; the push block stays at 128 bytes.
 };
 // The push block a merged run of fused-Swin layers takes instead. Twenty-uint
 // `PushFSwin` records go to the weight arena and the sync region to the
@@ -2709,6 +2719,17 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             if(host_boundary && sh.fam==F_UPS && C>32 && flag(argc,argv,"--isolate-ups"))
                 d.kern="fswinisolatedup"+std::to_string(C);
             if(host_boundary && s.type=="CCTinlayoutFusedPostBlockSwin1H")d.kern="fswinpost32";
+            // NR_ACT8 bookkeeping: a plain C=32 layer writes its output key and reads its input
+            // key; both sides are byte-capable only when they are plain C=32 layers.
+            const bool plain32 = sh.fam == F_FSWIN && !pre && !post && C == 32;
+            // Which layers take the byte path at all: the plain C=32 layers, the pre block and the
+            // downsample. The fused upsample and the post block read their C=32 tensors through the
+            // blend's f16 view, so a tensor they read must stay f16.
+            const bool aware = plain32 || pre || (host_boundary && sh.fam == F_DS && C == 32);
+            g_key_writer[key_of(s.block, s.layer)] = aware ? 1 : 0;
+            if (aware) ++g_key_read[x_src(s)].first;
+            else       ++g_key_read[x_src(s)].second;
+
             if (host_boundary && (pre || sh.fam==F_DS) && !flag(argc,argv,"--legacy-ds-quant")) {
                 p.pool_off=uint32_t(voff[pre ? key_of(s.block,s.layer) : pool_key(s.block)]);
                 p.pool_tiles_x=pre ? tiles_of(s.H/2) : uint32_t(pad4((s.H+1)/2)/4);
@@ -7594,6 +7615,30 @@ int main(int argc, char** argv) try {
     // chain matters, and the chain is what ships.
     const bool per_layer = flag(argc, argv, "--per-layer");
     // Warm exactly the measured command pattern, including step queries.
+    // NR_ACT8: evaluate the storage table once the whole plan is known, then stamp each plain
+    // C=32 dispatch with "this input/output tensor is bytes" in o_off's low two bits.
+    for (const auto& kv : g_key_writer) {
+        const auto r = g_key_read.find(kv.first);
+        const bool w = kv.second == 1;
+        const bool readers_ok = r != g_key_read.end() && r->second.first > 0 && r->second.second == 0;
+        g_act8_key[kv.first] = w && readers_ok;
+        if (std::getenv("NR_ACT8_SELFCHECK"))
+            std::fprintf(stderr, "key %d writer %d readers %d/%d byte %d\n", kv.first, kv.second,
+                         r == g_key_read.end() ? 0 : r->second.first,
+                         r == g_key_read.end() ? 0 : r->second.second,
+                         g_act8_key[kv.first] ? 1 : 0);
+    }
+    for (Disp& d : disp) {
+        std::string k = d.kern;
+        if (k.size() > 2 && k.compare(k.size() - 2, 2, "nh") == 0) k.resize(k.size() - 2);
+        if (k != "fswin32" && k != "fswinpre32" && k != "fswinds32") continue;
+        if (d.push.size() != sizeof(PushFSwin)) continue;
+        PushFSwin f{}; std::memcpy(&f, d.push.data(), sizeof f);
+        const int okey = int(f.o_off), xkey = int(f.x_off);
+        f.o_off |= (g_act8_key.count(okey) && g_act8_key[okey] ? 1u : 0u) |
+                   (g_act8_key.count(xkey) && g_act8_key[xkey] ? 2u : 0u);
+        std::memcpy(d.push.data(), &f, sizeof f);
+    }
     // Creating its query pool only after warmup introduces an idle transition.
     runner.per_step = per_layer;
     tel.start();
@@ -7618,11 +7663,31 @@ int main(int argc, char** argv) try {
             if (first >= 0 && size_t(first) < run.size())
                 std::snprintf(who, sizeof who, "b%03dl%d %.8s", run[size_t(first)]->block, run[size_t(first)]->layer,
                               run[size_t(first)]->type.c_str() + std::min<size_t>(2, run[size_t(first)]->type.size()));
+            // NR_ACT8: a C=32 layer of the six 8-bit pipelines keeps its tensor as one e4m3 code
+            // a byte, so the arena view decodes each code back to the f16 it used to hold and hashes
+            // that. Everything else (C=64 tensors, and the C=64 sides of dsp/fusedup) still reads
+            // the arena as FP16 pairs.
+            const bool act8 = g_act8_key.count(key) && g_act8_key[key];
             for (int view = 0; view < (NR_ARCH_RDNA3 ? 2 : 1); ++view) {
                 const size_t n = view == 0 ? bytes : bytes / 2;   // twin: one FP16 per e4m3 byte; arena: FP16 pairs
                 std::vector<uint16_t> h(n);
 #if NR_ARCH_RDNA3
                 if (view == 0) ctx.download(act_e, VkDeviceSize(voff.at(key)) * 2, h.data(), n * 2);
+                else if (act8) {
+                    // one code a byte: arena [off, off+bytes) holds this tensor's codes
+                    std::vector<uint8_t> code(n);          // n elements, one code a byte
+                    ctx.download(act, voff.at(key), code.data(), n);
+                    auto f16_bits = [](uint32_t c) {
+                        const uint32_t e = (c >> 3) & 0xFu, m = c & 0x7u;
+                        if (!e && !m) return uint16_t((c & 0x80u) << 8);
+                        const double v = e ? std::ldexp(1.0 + m / 8.0, int(e) - 7) : std::ldexp(double(m), -9);
+                        int ex; const double fr = std::frexp(v, &ex);
+                        return uint16_t(((c & 0x80u) << 8) | (uint16_t(ex - 1 + 15) << 10) |
+                                        uint16_t(std::lround((fr * 2.0 - 1.0) * 1024.0)));
+                    };
+                    h.assign(n, 0);
+                    for (size_t i = 0; i < n; ++i) h[i] = f16_bits(code[i]);
+                }
                 else ctx.download(act, voff.at(key), h.data(), n * 2);
 #else
                 ctx.download(act, voff.at(key), h.data(), n * 2);
@@ -7639,7 +7704,7 @@ int main(int argc, char** argv) try {
                     if (std::fabs(x) >= 448.0f) ++bad;
                     s2 += double(x) * x; amax = std::max(amax, double(std::fabs(x)));
                 }
-                if (zero == n) continue;   // untouched in this view
+                if (zero == h.size()) continue;   // untouched in this view
                 std::printf("%-5d %-9d %-14s %-24s %10zu %9.4g %9.4g %7.2f%% %8zu  %016llx\n", key, first, who,
                             view == 0 ? (NR_ARCH_RDNA3 ? "e4m3 twin" : "arena as f16") : "arena as f16", n,
                             std::sqrt(s2 / double(n)), amax, 100.0 * double(zero) / double(n), bad,

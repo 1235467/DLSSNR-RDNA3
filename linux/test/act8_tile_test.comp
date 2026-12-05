@@ -27,6 +27,10 @@ layout(set = 0, binding = 6) buffer BRef   { float16_t b_ref[];  };
 layout(set = 0, binding = 7) buffer BCand  { float16_t b_cand[]; };
 layout(set = 0, binding = 8) buffer AccRt  { float acc_rt[]; };
 layout(set = 0, binding = 9) buffer Vals32 { float vals32[]; };
+// The f16 accumulator: its own tile stores, and the byte tile written from it.
+layout(set = 0, binding = 10) buffer Acc16Ref { float16_t acc16_ref[]; };
+layout(set = 0, binding = 11) buffer Acc16U8  { uint8_t   acc16_u8[];  };
+layout(set = 0, binding = 12) buffer Acc16Rt  { float16_t acc16_rt[];  };
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -56,4 +60,14 @@ void main() {
     NR_FRAG_ACC rt;
     NR_A8_LOAD_ACC_COL(rt, acc_u8, 0u, 16u);
     NR_STORE_ACC_COL(rt, acc_rt, 0u, 16u);
+
+    // The f16 accumulator, same tile: f16 store as the reference, bytes from NR_A8_*_ACC16_COL,
+    // and the byte round trip back through the f16 store.
+    NR_FRAG_ACC16 a16;
+    NR_LOAD_ACC_COL(a16, vals, 0u, 16u);
+    NR_STORE_ACC_COL(a16, acc16_ref, 0u, 16u);
+    NR_A8_STORE_ACC16_COL(a16, acc16_u8, 0u, 16u);
+    NR_FRAG_ACC16 a16r;
+    NR_A8_LOAD_ACC16_COL(a16r, acc16_u8, 0u, 16u);
+    NR_STORE_ACC_COL(a16r, acc16_rt, 0u, 16u);
 }
