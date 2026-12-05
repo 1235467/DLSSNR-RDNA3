@@ -1914,7 +1914,11 @@
 #endif
             NR_MGA(m)
             for (int k = 0; k < NR_CF; ++k) {
+#if defined(NR_FIXP) && NR_FIXP
+                for (int r = 2 * NR_DF; r < 3 * NR_DF; ++r) {
+#else
                 for (int r = 0; r < 3 * NR_DF; ++r) {
+#endif
 #if NR_WPF
                     NR_WPF_STEP(wpq, k * 3 * NR_DF + r, NR_WPF_Q_TOT, NR_WPF_Q_ADDR)
 #define NR_WPF_WF_Q NR_WPF_AT(wpq, k * 3 * NR_DF + r)
@@ -1947,6 +1951,7 @@
             // staging array was f16.
             // The shipping normalization squares and reduces in FP16.
             // Its overflow-to-zero reciprocal norm is observable on real tensors.
+#if !(defined(NR_FIXP) && NR_FIXP)
 #if NR_PACKED_SWIN_MATH
 #if NR_NORM_F32
             // **Square and reduce in f32, straight out of the accumulator.**
@@ -2076,8 +2081,10 @@
             NR_F16 nq=nr_norm_rsq(sq[0]);
             NR_F16 nk=nr_norm_rsq(sk[0]);
 #endif
+#endif
             const uint t0 = tok0 + uint(m) * 16u;
             for (int d = 0; d < NR_DF; ++d) {
+#if !(defined(NR_FIXP) && NR_FIXP)
 #if NR_QBATCH_ON
 #define NR_QV_Q(c) (((NR_N2_Q(NR_QKVA(m, d)[c], NR_QKVA(m, d)[(c) + 1]))      \
                      * f16vec2(nq)) * f16vec2(hscale))
@@ -2150,6 +2157,7 @@
                 }
 #else
                 NR_STORE_ACC_COL(kf, lds_k, NR_WKB t0 * uint(NR_HD) + uint(d) * 16u, uint(NR_HD));
+#endif
 #endif
 #endif
                 NR_PV_STAGE_FRAG vf;
@@ -2324,6 +2332,7 @@
 #endif
 #else
         NR_PV_OPB pb[NR_MF][NR_JF];
+#if !(defined(NR_FIXP) && NR_FIXP)
 #if NR_QUANT_PAIRED
         f16vec2 pq2[NR_MF][NR_JF][4];
 #else
@@ -2508,6 +2517,7 @@
 #endif
         }
 #endif
+#endif
 #if defined(NR_FIXP) && NR_FIXP   // the fixed probabilities replace P
 #if NR_HWAVES
 #error "NR_FIXP: one-wave C=32 bodies only"
@@ -2539,7 +2549,7 @@
             }
 #if NR_VOMERGE
             for (int m = 0; m < NR_MF; ++m) nr_ctxf[m][hh * NR_DF + e] = a[m];
-#endif
+#else
             for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
 #if NR_CONTEXT_LDS || NR_HWAVES
                 NR_STAGE_FRAG out_context;
@@ -2582,6 +2592,7 @@
 #endif
 #endif
             }
+#endif
         }
 #endif
 #if NR_HEADS > 1

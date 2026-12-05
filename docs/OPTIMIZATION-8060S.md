@@ -102,9 +102,10 @@ Ported to `linux/shaders/rdna3/` (`NR_SACT=1`, `NR_FIXP=1`, `NR_VOMERGE=1`, `pip
 `fswin32nhd`), optional alongside the bit-exact default models (`CC_SMALL_FP8` and `CC_SILVER_AARDWOLD` stay
 EXACT). On the 8060S:
 
-- 1080p GPU profile: **21.40 ms** (down from ~23.5 ms exact small model; `fswinimagepost32` 3.36 → 2.44 ms,
-  `fswinfusedup32` 0.92 → 0.70 ms, `fswin32nhd` 0.81 → 0.60 ms, persistent C=64/128/256 −0.79 ms; 0 spills
-  on all three `NR_FIXP` + `NR_VOMERGE` pipelines).
+- 1080p GPU profile: **~20.8–21.5 ms** (`--perf 20` wall **22.0 ms**; down from ~23.5 ms profile / 24.5 ms
+  wall on the exact small model): `fswinimagepost32` 3.36 → **2.05 ms** (−39 %, 48 → 32 WMMA, 92 → 60 DS),
+  `fswinfusedup32` 0.92 → **0.61 ms** (192 VGPR, 5 waves/SIMD), `fswin32nhd` 0.81 → **0.51 ms** (192 VGPR,
+  5 waves/SIMD), persistent C=64/128/256 −0.79 ms; 0 spills on all three `NR_FIXP` + `NR_VOMERGE` pipelines.
 - Quality vs NVIDIA (`310.9.16`): 1080p **45.70 dB** / SSIM 0.99541, 1440p **45.85 dB** / SSIM 0.99502,
   4K **46.90 dB** / SSIM 0.99564 (deterministic across runs).
 - For reference, a local-only test of `NR_QUANT_F16_ONLY=1` (dropping software e4m3 rounding) only reached
