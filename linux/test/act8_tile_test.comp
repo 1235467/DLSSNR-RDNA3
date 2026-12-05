@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The 8-bit tile helpers of act8.glsl against the FP16 staging they replace (act8_tile_test.cpp).
+// One workgroup, 32 lanes, one 16x16 tile. Every result is written out and compared on the host:
+//   A and B operands: NR_LOAD_A/B from the f16 tile vs NR_A8_LOAD16 from the code bytes,
+//   32 lanes x 16 components each;
+//   accumulator: NR_STORE_ACC_COL into f32 vs NR_A8_STORE_ACC_COL into bytes (decoded on the
+//   host), and NR_A8_LOAD_ACC_COL read back and stored as f32. The accumulator tile is f32 on
+//   both sides: an f32 fragment cannot be loaded from or stored to a 16-bit array.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define NR_ACC_F16 0
+#include "coopmm.glsl"
+#include "act8.glsl"
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer Codes  { uint8_t   codes[];  };
+layout(set = 0, binding = 1) buffer Vals   { float16_t vals[];   };
+layout(set = 0, binding = 2) buffer AccRef { float acc_ref[]; };
+layout(set = 0, binding = 3) buffer AccU8  { uint8_t   acc_u8[]; };
+layout(set = 0, binding = 4) buffer ARef   { float16_t a_ref[];  };
+layout(set = 0, binding = 5) buffer ACand  { float16_t a_cand[]; };
+layout(set = 0, binding = 6) buffer BRef   { float16_t b_ref[];  };
+layout(set = 0, binding = 7) buffer BCand  { float16_t b_cand[]; };
+layout(set = 0, binding = 8) buffer AccRt  { float acc_rt[]; };
+layout(set = 0, binding = 9) buffer Vals32 { float vals32[]; };
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+
+    NR_FRAG_A ra;
+    NR_LOAD_A(ra, vals, 0u, 16u);
+    NR_FRAG_A ca;
+    NR_A8_LOAD16(ca, codes, 0u);
+
+    NR_FRAG_B rb;
+    NR_LOAD_B(rb, vals, 0u, 16u);
+    NR_FRAG_B cb;
+    NR_A8_LOAD16(cb, codes, 0u);
+
+    for (uint i = 0u; i < 16u; ++i) {
+        a_ref[lane * 16u + i] = float16_t(ra[i]);
+        a_cand[lane * 16u + i] = float16_t(ca[i]);
+        b_ref[lane * 16u + i] = float16_t(rb[i]);
+        b_cand[lane * 16u + i] = float16_t(cb[i]);
+    }
+
+    NR_FRAG_ACC acc;
+    NR_LOAD_ACC_COL(acc, vals32, 0u, 16u);
+    NR_STORE_ACC_COL(acc, acc_ref, 0u, 16u);
+    NR_A8_STORE_ACC_COL(acc, acc_u8, 0u, 16u);
+
+    NR_FRAG_ACC rt;
+    NR_A8_LOAD_ACC_COL(rt, acc_u8, 0u, 16u);
+    NR_STORE_ACC_COL(rt, acc_rt, 0u, 16u);
+}
