@@ -18,6 +18,17 @@ Four optimizations; the first four bullets of upstream's description are the one
 | `NR_VOMERGE=1` | a one-head layer's V and output projections become one matrix; the f32 context is added to the residual instead of being projected | the context store in `fswin_body.glsl` (the PV product) and stage 6 (the output projection) |
 | `NR_CONSTH=1` | the C=512 attention heads whose P is 1/64 for every input skip their Q and K projections, the QK^T and the softmax; the result is bit-identical | `attn.comp`'s QKV macros, for the shipping QKSWAP + WPAIR + KOFF shape, plus `include/attn_v_epi.glsl` |
 
+Only `NR_CONSTH` is bit-identical. `NR_SACT` and `NR_FIXP` are fitted approximations, and
+`NR_VOMERGE` is exact in real arithmetic (`P (V Wo) = (P V) Wo`) but not bit-exact in the arithmetic this
+build runs: its merged V and output weights are fitted at install, and the f32 context is added to the
+residual instead of being projected, so the e4m3 quantisation between the context and the projection and
+the f32 accumulation order change. It needs its own golden and PSNR/SSIM like the other two; nothing here
+is EXACT against `CC_SILVER_AARDWOLD` except `NR_CONSTH`.
+
+`NR_CONSTH` is ported: commit `502ad4f`, 173 of 256 constant heads on the big model, 4K `attn` 9.209 →
+5.455 ms (−41 %), frame −4.4 / −3.5 / −3.0 % (three-run median), the small model 0 of 64. The estimate
+below is kept as it was written, before the port.
+
 ## Per kernel
 
 Effort assumes one engineer who already knows this codebase, with the card available.
@@ -48,6 +59,12 @@ needs (it is the family that reaches about 50 % of matrix peak, and its cost is 
 
 ### `NR_VOMERGE` - two to three days, the one real risk
 
+The identity is exact on paper and not in the arithmetic: the install fits the V and output weights into
+one matrix, and the f32 context is added to the residual instead of going through the output projection,
+so both the e4m3 quantisation between the context and the projection and the f32 accumulation order
+change. Treat it as a new golden (PSNR/SSIM against NVIDIA), not as an EXACT change; only `NR_CONSTH`
+keeps the base network's output.
+
 Mechanically it is the same change as RDNA4's: keep the context in `nr_ctxf[NR_MF][NR_CF]` across stage 6
 and add it to the residual instead of projecting it. The cost is that `nr_ctxf` is 8 accumulators a
 token tile held live through the output projection - on RDNA4 that is 64 VGPRs; on RDNA3 the same data,
@@ -59,7 +76,7 @@ So the RDNA3 version has to be checked in the ISA (`RADV_DEBUG=shaders`, VGPRs a
 it can be called done, and it may need the two-wave C=32 body split differently. The saving is one 32x32
 projection per merged layer; if it costs occupancy it is a loss. This is why it goes last.
 
-### `NR_CONSTH` - three to five days, medium risk
+### `NR_CONSTH` - ported (`502ad4f`); the estimate was three to five days, medium risk
 
 `attn.comp` on RDNA4 gets a V-only variant of the QKV macros (`NR_QKV_LOOP_V`, `NR_QLOADS_V`,
 `NR_QM_IV`, ...) and `attn_v_epi.glsl`, the V half of the QKV epilogue. The RDNA3 `attn.comp` is the same
@@ -123,11 +140,11 @@ One engineer, the card available, no other work:
 | --- | --- |
 | `NR_SACT` | 0.5 day |
 | `NR_FIXP` | 2 to 3 days |
-| `NR_CONSTH` | 3 to 5 days |
+| `NR_CONSTH` | done in `502ad4f` |
 | `NR_VOMERGE` | 2 to 3 days |
 | overlays, `NR_SWI4_ROT`, packaging and install (`-rdna3`, a fourth network or replacing int4 mixed) | 4 to 6 days |
 | goldens and tuning on the card | 2 to 3 weeks, iterative |
-| **Quality level** | **3 to 4 weeks** |
+| **Quality level** | **3 to 4 weeks** (CONSTH already done) |
 | **all four levels** | **5 to 6 weeks** |
 
 That is why the port-gap list put this last: it is the largest single item, larger than
@@ -138,7 +155,7 @@ That is why the port-gap list put this last: it is the largest single item, larg
 1. `NR_SACT` alone, behind its own overlay entry, measured on the card. It is half a day, cannot regress,
    and says at once whether RDNA3's VALU is as exposed as the C=32 port's history suggests.
 2. `NR_FIXP`, same way.
-3. `NR_CONSTH`, after the VGPR check on `attn.comp`.
+3. `NR_CONSTH` is done in `502ad4f`; the rest starts at `NR_SACT`.
 4. `NR_VOMERGE` last: it is the one that can lose to register pressure, and by then the other three are
    banked.
 
