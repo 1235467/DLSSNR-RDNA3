@@ -7,6 +7,7 @@
 #define NR_NO_MAIN 1
 #include "nr_graph.cpp"
 #include "nr_input_check.hpp"
+#include "nr_burst_capture.hpp"
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -1089,6 +1090,7 @@ struct Runtime::Impl {
     Check check;
     // NR_INPUT_CHECK (nr_input_check.hpp): what the engine path is handed and hands back.
     incheck::State incheck;
+    burst::State burst;
     void check_record(VkCommandBuffer cmd) {
         auto& k = check;
         auto& s = session;
@@ -1272,6 +1274,7 @@ struct Runtime::Impl {
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
         incheck.destroy(s.ctx);
+        burst.destroy(s.ctx);
         temporal.destroy(s.ctx);
         if (s.ctx.pipeline_cache) {
             vkDestroyPipelineCache(s.ctx.device, s.ctx.pipeline_cache, nullptr);
@@ -2766,9 +2769,48 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     s.retarget(cmd);
     impl_->controls(effective);
     impl_->check_read();
-    if (engine && temporal)
+    if (engine && temporal) {
+        impl_->burst.record(s.ctx, cmd, frame, *engine, temporal->feature, impl_->recordings);
+        if (impl_->burst.passthrough_enabled()) {
+            const ColourFrame* pt_tgt = engine->target.image && engine->target.image != frame.image ? &engine->target : nullptr;
+            if (pt_tgt) {
+                barrier(cmd, frame.image, frame.before, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        frame.before_stage, frame.before_access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                barrier(cmd, pt_tgt->image, pt_tgt->before, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        pt_tgt->before_stage, pt_tgt->before_access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkImageCopy cp{}; cp.srcSubresource = cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.extent = {frame.width, frame.height, 1};
+                vkCmdCopyImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               pt_tgt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                barrier(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame.after,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT, frame.after_stage, frame.after_access);
+                barrier(cmd, pt_tgt->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pt_tgt->after,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, pt_tgt->after_stage, pt_tgt->after_access);
+            } else if (frame.before != frame.after) {
+                barrier(cmd, frame.image, frame.before, frame.after,
+                        frame.before_stage, frame.before_access, frame.after_stage, frame.after_access);
+            }
+            if (engine->motion.image && engine->motion.before != engine->motion.after)
+                barrier(cmd, engine->motion.image, engine->motion.before, engine->motion.after,
+                        engine->motion.before_stage, engine->motion.before_access,
+                        engine->motion.after_stage, engine->motion.after_access);
+            if (engine->depth.image && engine->depth.before != engine->depth.after) {
+                VkImageMemoryBarrier db{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                db.srcAccessMask = engine->depth.before_access; db.dstAccessMask = engine->depth.after_access;
+                db.oldLayout = engine->depth.before; db.newLayout = engine->depth.after;
+                db.srcQueueFamilyIndex = db.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                db.image = engine->depth.image;
+                const VkImageAspectFlags asp = depth_stencil_aspects(engine->depth.format);
+                db.subresourceRange = {asp ? asp : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd, engine->depth.before_stage, engine->depth.after_stage,
+                                     0, 0, nullptr, 0, nullptr, 1, &db);
+            }
+            ++impl_->recordings;
+            return result;
+        }
         impl_->incheck.begin(s.ctx, cmd, frame, *engine, temporal->feature, impl_->recordings,
                              impl_->temporal.lw[0], impl_->temporal.lh[0], impl_->mw, impl_->mh);
+    }
     // The network extent: the frame's.
     const uint32_t nw = impl_->mw, nh = impl_->mh;
     const uint32_t passes = 1;
