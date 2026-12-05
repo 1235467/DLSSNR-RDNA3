@@ -1069,41 +1069,45 @@ void nr_finish_fragment(NR_FRAG_ACC a, uint tok0, uint ch0, uint lane) {
 #else
     NR_FRAG_ACC16 result;
 #endif
-    for (int c = 0; c < 8; ++c) {
-        float raw = a[c];
+    for (int c = 0; c < 8; c += 2) {
+        NR_F16 vp[2];
+        for (int p = 0; p < 2; ++p) {
+            const int ci = c + p;
+            float raw = a[ci];
 #ifdef NR_NO_RESIDUAL
-        // `NR_EPI_VALUE`'s own no-residual arm, unchanged: the LDS it read
-        // `raw` back from was an identity round trip on an f32.
-        NR_F16 v = NR_F16(NR_ACT_APPLY(raw));
+            // `NR_EPI_VALUE`'s own no-residual arm, unchanged: the LDS it read
+            // `raw` back from was an identity round trip on an f32.
+            vp[p] = NR_F16(NR_ACT_APPLY(raw));
 #else
 #if NR_EPI_LANEBYTE
-        NR_F16 r = NR_F16(act_e4m3[(pc.r_off + tile + nr_lb) + uint(c) * 32u]);
+            NR_F16 r = NR_F16(act_e4m3[(pc.r_off + tile + nr_lb) + uint(ci) * 32u]);
 #else
-        NR_F16 r = NR_F16(act_e4m3[pc.r_off + tile +
-                                  NR_ACC_ROW(lane, c) * 16u + col]);
+            NR_F16 r = NR_F16(act_e4m3[pc.r_off + tile +
+                                      NR_ACC_ROW(lane, ci) * 16u + col]);
 #endif
 #ifdef NR_EPILOGUE_NVIDIA
-        float gr = nr_round_f16(float(g) * float(r));
-        NR_F16 v = NR_F16(nr_round_f16(raw) + gr);
+            float gr = nr_round_f16(float(g) * float(r));
+            vp[p] = NR_F16(nr_round_f16(raw) + gr);
 #else
-        NR_F16 v = NR_F16(NR_ACT_APPLY(raw + float(g) * float(r)));
+            vp[p] = NR_F16(NR_ACT_APPLY(raw + float(g) * float(r)));
 #endif
 #endif
+        }
 #ifdef NR_OUT_E4M3
+        const f16vec2 qp = nr_e4m3_round_pair(f16vec2(vp[0], vp[1]));
 #if NR_OUT_PERM
-        const NR_E4M3 qc = nr_quant_e4m3(v);
-        qv[c] = qc;
+        qv[c] = qp.x; qv[c + 1] = qp.y;
 #if NR_OUT_PERM == 2
-        result[c] = qc;
+        result[c] = qp.x; result[c + 1] = qp.y;
 #endif
 #else
-        result[c] = nr_quant_e4m3(v);
+        result[c] = qp.x; result[c + 1] = qp.y;
 #endif
 #if NR_POOL_FRAG
-        pvv[c] = v;
+        pvv[c] = vp[0]; pvv[c + 1] = vp[1];
 #endif
 #else
-        result[c] = v;
+        result[c] = vp[0]; result[c + 1] = vp[1];
 #endif
     }
     // Each store is the address the per-element epilogue writes, restated as a
