@@ -85,6 +85,9 @@ stays at 53 to 55 °C and the times no longer drift systematically. The clock st
 the 2.9 GHz ceiling while the card reaches 81 to 91 °C, so expect the times to move with the cooling and
 the power limit of the machine. All twenty runs were EXACT against the goldens.
 
+The 4K profile of every kernel and the 1080p instruction mix, peak VGPRs and spills are in
+[docs/PROFILE-8060S.md](docs/PROFILE-8060S.md).
+
 ## Companion project
 
 [dlssnr-pytorch](https://github.com/mauri870/dlssnr-pytorch) is an independent PyTorch implementation of the
