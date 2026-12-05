@@ -31,6 +31,9 @@ cp -- "$NR_PRODUCT_SPV"/g_*.spv "$dst/shaders/"
 for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt; do
     cp -- "$NR_PRODUCT_SPV/$f" "$dst/shaders/"
 done
+if [[ -f "$NR_PRODUCT_SPV/const-heads.txt" ]]; then
+    cp -- "$NR_PRODUCT_SPV/const-heads.txt" "$dst/shaders/"
+fi
 cp -- "$NR_PRODUCT_SPV"/runtime/* "$dst/shaders/runtime/"
 cp -- "$NR_PRODUCT_SPV"/temporal/* "$dst/shaders/temporal/"
 bash linux/build/build_renodx.sh "$dst/shaders/renodx" > /dev/null   # the RenoDX-style option

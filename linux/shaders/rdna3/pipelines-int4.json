@@ -325,6 +325,7 @@
   },
   "attn4": {
    "base": "attn",
+   "remove": ["NR_CONSTH=1"],
    "add": [
     "NR_ATTN_I4=1",
     "NR_I4=1",
