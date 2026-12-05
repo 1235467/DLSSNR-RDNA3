@@ -10,7 +10,10 @@ void main() {
     if (i < 65536u) {
         float16_t h = unpackFloat2x16(in_[i])[0];
         out_[i] = float(nr_quant_e4m3(h));
-    } else {
+    } else if (i < 65536u + 256u) {
         out_[i] = float(nr_e4m3_decode(i - 65536u));
+    } else {
+        const uint code = i - 65536u - 256u;
+        out_[i] = float(nr_e4m3_encode(nr_e4m3_decode(code)));
     }
 }

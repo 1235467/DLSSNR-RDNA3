@@ -26,6 +26,27 @@ float16_t nr_e4m3_decode(uint code) {
     return (code & 0x7Fu) == 0x7Fu ? unpackFloat2x16(0x7E00u)[0] : v;
 }
 
+// The exact inverse of nr_e4m3_decode for a value that is already on the e4m3 grid (the only
+// values the network stores): v / 256 is the code's h word decode builds, exactly, including the
+// e4m3 subnormals (they are f16 subnormals there), so the code is that word's sign and
+// exponent/mantissa bits. A value with more than e4m3 precision would be truncated, not rounded;
+// the callers quantise first.
+uint nr_e4m3_encode(float16_t v) {
+    const float16_t h = v * float16_t(1.0 / 256.0);
+    const uint bits = packFloat2x16(f16vec2(h, 0.0hf));
+    return ((bits & 0x8000u) >> 8) | ((bits & 0x7F80u) >> 7);
+}
+
+// Four codes at a time, in a u32 word's byte order (the tile-blocked arena stores them so).
+f16vec4 nr_e4m3_decode4(uint u) {
+    return f16vec4(nr_e4m3_decode(u & 0xFFu), nr_e4m3_decode((u >> 8) & 0xFFu),
+                   nr_e4m3_decode((u >> 16) & 0xFFu), nr_e4m3_decode(u >> 24));
+}
+uint nr_e4m3_encode4(f16vec4 v) {
+    return nr_e4m3_encode(v.x) | (nr_e4m3_encode(v.y) << 8) | (nr_e4m3_encode(v.z) << 16) |
+           (nr_e4m3_encode(v.w) << 24);
+}
+
 // NR_QUANT_F16_ONLY=1 (diagnostic, off by default): keep the clamp to +-448 and stop rounding onto the e4m3 grid, so a
 // value leaves at the precision of the f16 it is stored in. The picture changes; this measures what the rounding costs.
 #ifndef NR_QUANT_F16_ONLY
