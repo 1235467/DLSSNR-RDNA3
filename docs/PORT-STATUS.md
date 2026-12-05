@@ -22,6 +22,7 @@ and what has and has not been checked on hardware.
 | CC_SMALL_FP8 and CC_SILVER_AARDWOLD networks | unchanged from 0.0.8; see the verification below |
 | int4 mixed | unchanged from 0.0.8, one tier; tables in `linux/data/int4/rdna3/`, weights `dlssnr-amd/dlssnr-int4.bin` |
 | The small model (`CC_SMALL_FP8.bin`) | unchanged from 0.0.8 |
+| `CC_SMALL_FP8_EXPERIMENTAL` (optional) | ported to RDNA3 (`NR_SACT`, `NR_FIXP`, `NR_VOMERGE`, `linux/shaders/rdna3/pipelines-experimental.json`, `fswin32nhd`); 8060S 1080p profile 21.40 ms, 45.70 / 45.85 / 46.90 dB vs NVIDIA |
 | Temporal reuse (the network on every Nth frame) | kept; it is this branch's own feature |
 
 Model files use upstream's names since this merge: `CC_SILVER_AARDWOLD.bin` and `CC_SMALL_FP8.bin`. An
@@ -35,9 +36,6 @@ networks it has.
 
 ## Not in place
 
-- **CC_SMALL_FP8_EXPERIMENTAL** on RDNA3. Needs `NR_SACT`, `NR_FIXP` and `NR_VOMERGE` in the RDNA3 kernels,
-  `pipelines-experimental.json` for `rdna3/`, the `fswin32nhd` pipeline, and a new golden (its picture is not
-  the base network's by design).
 - **CC_SILVER_AARDWOLD_OPTIMIZED** and its four levels on RDNA3. Needs `pipelines-optimized.json`,
   `-performance.json`, `-ultra.json` and an int4 overlay for `rdna3/`, the same shader work as above plus
   `NR_CONSTH`, and new goldens. What each kernel costs and how much of the speed survives on RDNA3:

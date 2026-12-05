@@ -6048,10 +6048,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             if (!d.s) continue;
             const std::string& k = d.kern;
             const int ok = key_of(d.s->block, d.s->layer);
-            if (k == "fswin32" || k == "fswin32nh" || k == "fswinfusedup32" || k == "fswinfusedup32nh") {
+            if (k == "fswin32" || k == "fswin32nh" || k == "fswin32nhd" || k == "fswinfusedup32" || k == "fswinfusedup32nh") {
                 w8[ok] = 1;
             }
-            if (k == "fswin32" || k == "fswin32nh" || k == "fswindsp32nh") {
+            if (k == "fswin32" || k == "fswin32nh" || k == "fswin32nhd" || k == "fswindsp32nh") {
                 ++r_ok[x_src(*d.s)];
             } else {
                 if (d.s->nin > 0 && d.s->in0 >= 0) ++r_bad[x_src(*d.s)];
@@ -6071,7 +6071,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
             uint32_t bits = 0;
             if (k == "fswinimagepreds32nh") {
                 if (g_act8_key[skip_key(d.s->block)]) bits |= 2u;
-            } else if (k == "fswin32" || k == "fswin32nh") {
+            } else if (k == "fswin32" || k == "fswin32nh" || k == "fswin32nhd") {
                 if (g_act8_key[x_src(*d.s)]) bits |= 1u;
                 if (g_act8_key[key_of(d.s->block, d.s->layer)]) bits |= 2u;
             } else if (k == "fswindsp32nh") {

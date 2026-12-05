@@ -95,3 +95,17 @@ set at 224–240 VGPR, and the waves that would hide it are capped by the same 2
 1080p means changing the arithmetic (online softmax, approximate activations) or the architecture, both
 outside this branch's EXACT rule. The 12 to 17 % in the table at the top is what strict bit-exactness
 buys on this card.
+
+## Optional non-exact: `CC_SMALL_FP8_EXPERIMENTAL`
+
+Ported to `linux/shaders/rdna3/` (`NR_SACT=1`, `NR_FIXP=1`, `NR_VOMERGE=1`, `pipelines-experimental.json`,
+`fswin32nhd`), optional alongside the bit-exact default models (`CC_SMALL_FP8` and `CC_SILVER_AARDWOLD` stay
+EXACT). On the 8060S:
+
+- 1080p GPU profile: **21.40 ms** (down from ~23.5 ms exact small model; `fswinimagepost32` 3.36 → 2.44 ms,
+  `fswinfusedup32` 0.92 → 0.70 ms, `fswin32nhd` 0.81 → 0.60 ms, persistent C=64/128/256 −0.79 ms; 0 spills
+  on all three `NR_FIXP` + `NR_VOMERGE` pipelines).
+- Quality vs NVIDIA (`310.9.16`): 1080p **45.70 dB** / SSIM 0.99541, 1440p **45.85 dB** / SSIM 0.99502,
+  4K **46.90 dB** / SSIM 0.99564 (deterministic across runs).
+- For reference, a local-only test of `NR_QUANT_F16_ONLY=1` (dropping software e4m3 rounding) only reached
+  22.56 ms profile (23.1 ms wall) while dropping PSNR to 38.43 / 35.61 / 35.74 dB.
