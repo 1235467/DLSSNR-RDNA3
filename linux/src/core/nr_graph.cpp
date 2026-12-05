@@ -6037,6 +6037,59 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
     runner.poison.clear();
     runner.zero_buffer = VK_NULL_HANDLE;
     runner.zero_bytes = 0;
+    // NR_ACT8 (RDNA3): stamp C=32 dispatches whose inputs/outputs are 1-byte e4m3 in `act`
+    // (binding 16) rather than 2-byte FP16 in `act_e` (binding 0). Evaluated here inside build()
+    // before `steps` is populated so both nr_graph and nr_runtime use it.
+    g_act8_key.clear();
+#if NR_ARCH_RDNA3
+    if (!(std::getenv("NR_NO_ACT8") && std::atoi(std::getenv("NR_NO_ACT8")))) {
+        std::map<int, int> w8, r_ok, r_bad;
+        for (const Disp& d : disp) {
+            if (!d.s) continue;
+            const std::string& k = d.kern;
+            const int ok = key_of(d.s->block, d.s->layer);
+            if (k == "fswin32" || k == "fswin32nh" || k == "fswinfusedup32" || k == "fswinfusedup32nh") {
+                w8[ok] = 1;
+            }
+            if (k == "fswin32" || k == "fswin32nh" || k == "fswindsp32nh") {
+                ++r_ok[x_src(*d.s)];
+            } else {
+                if (d.s->nin > 0 && d.s->in0 >= 0) ++r_bad[x_src(*d.s)];
+                if (d.s->nin > 1 && d.s->in1 >= 0) ++r_bad[skip_key(d.s->in1)];
+            }
+        }
+        for (const auto& kv : w8) {
+            const int key = kv.first;
+            g_act8_key[key] = (r_ok[key] > 0 && r_bad[key] == 0);
+            if (std::getenv("NR_ACT8_SELFCHECK"))
+                std::fprintf(stderr, "act8 key %d r_ok=%d r_bad=%d -> %d\n",
+                             key, r_ok[key], r_bad[key], g_act8_key[key] ? 1 : 0);
+        }
+        for (Disp& d : disp) {
+            if (!d.s || d.push.size() < sizeof(PushFSwin)) continue;
+            const std::string& k = d.kern;
+            uint32_t bits = 0;
+            if (k == "fswinimagepreds32nh") {
+                if (g_act8_key[skip_key(d.s->block)]) bits |= 2u;
+            } else if (k == "fswin32" || k == "fswin32nh") {
+                if (g_act8_key[x_src(*d.s)]) bits |= 1u;
+                if (g_act8_key[key_of(d.s->block, d.s->layer)]) bits |= 2u;
+            } else if (k == "fswindsp32nh") {
+                if (g_act8_key[x_src(*d.s)]) bits |= 1u;
+            } else if (k == "fswinfusedup32" || k == "fswinfusedup32nh") {
+                if (g_act8_key[key_of(d.s->block, d.s->layer)]) bits |= 2u;
+            } else if (k == "fswinimagepost32") {
+                if (g_act8_key[x_src(*d.s)]) bits |= 1u;
+                if (d.s->nin > 1 && d.s->in1 >= 0 && g_act8_key[skip_key(d.s->in1)]) bits |= 2u;
+            }
+            if (bits) {
+                PushFSwin f{}; std::memcpy(&f, d.push.data(), sizeof f);
+                f.o_off = (f.o_off & ~3u) | bits;
+                std::memcpy(d.push.data(), &f, sizeof f);
+            }
+        }
+    }
+#endif
     // diagnostic NR_DUP=k1,k2: run those kernels twice back to back (idempotent
     // layers only), so the second copy shows the kernel with warm caches.
     const std::string dupk = std::getenv("NR_DUP") ? std::string(",") + std::getenv("NR_DUP") + "," : "";
@@ -7615,30 +7668,6 @@ int main(int argc, char** argv) try {
     // chain matters, and the chain is what ships.
     const bool per_layer = flag(argc, argv, "--per-layer");
     // Warm exactly the measured command pattern, including step queries.
-    // NR_ACT8: evaluate the storage table once the whole plan is known, then stamp each plain
-    // C=32 dispatch with "this input/output tensor is bytes" in o_off's low two bits.
-    for (const auto& kv : g_key_writer) {
-        const auto r = g_key_read.find(kv.first);
-        const bool w = kv.second == 1;
-        const bool readers_ok = r != g_key_read.end() && r->second.first > 0 && r->second.second == 0;
-        g_act8_key[kv.first] = w && readers_ok;
-        if (std::getenv("NR_ACT8_SELFCHECK"))
-            std::fprintf(stderr, "key %d writer %d readers %d/%d byte %d\n", kv.first, kv.second,
-                         r == g_key_read.end() ? 0 : r->second.first,
-                         r == g_key_read.end() ? 0 : r->second.second,
-                         g_act8_key[kv.first] ? 1 : 0);
-    }
-    for (Disp& d : disp) {
-        std::string k = d.kern;
-        if (k.size() > 2 && k.compare(k.size() - 2, 2, "nh") == 0) k.resize(k.size() - 2);
-        if (k != "fswin32" && k != "fswinpre32" && k != "fswinds32") continue;
-        if (d.push.size() != sizeof(PushFSwin)) continue;
-        PushFSwin f{}; std::memcpy(&f, d.push.data(), sizeof f);
-        const int okey = int(f.o_off), xkey = int(f.x_off);
-        f.o_off |= (g_act8_key.count(okey) && g_act8_key[okey] ? 1u : 0u) |
-                   (g_act8_key.count(xkey) && g_act8_key[xkey] ? 2u : 0u);
-        std::memcpy(d.push.data(), &f, sizeof f);
-    }
     // Creating its query pool only after warmup introduces an idle transition.
     runner.per_step = per_layer;
     tel.start();
@@ -7669,11 +7698,11 @@ int main(int argc, char** argv) try {
             // the arena as FP16 pairs.
             const bool act8 = g_act8_key.count(key) && g_act8_key[key];
             for (int view = 0; view < (NR_ARCH_RDNA3 ? 2 : 1); ++view) {
+                if (NR_ARCH_RDNA3 && act8 && view == 1) continue;
                 const size_t n = view == 0 ? bytes : bytes / 2;   // twin: one FP16 per e4m3 byte; arena: FP16 pairs
                 std::vector<uint16_t> h(n);
 #if NR_ARCH_RDNA3
-                if (view == 0) ctx.download(act_e, VkDeviceSize(voff.at(key)) * 2, h.data(), n * 2);
-                else if (act8) {
+                if (view == 0 && act8) {
                     // one code a byte: arena [off, off+bytes) holds this tensor's codes
                     std::vector<uint8_t> code(n);          // n elements, one code a byte
                     ctx.download(act, voff.at(key), code.data(), n);
@@ -7688,6 +7717,7 @@ int main(int argc, char** argv) try {
                     h.assign(n, 0);
                     for (size_t i = 0; i < n; ++i) h[i] = f16_bits(code[i]);
                 }
+                else if (view == 0) ctx.download(act_e, VkDeviceSize(voff.at(key)) * 2, h.data(), n * 2);
                 else ctx.download(act, voff.at(key), h.data(), n * 2);
 #else
                 ctx.download(act, voff.at(key), h.data(), n * 2);

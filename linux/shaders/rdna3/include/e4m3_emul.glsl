@@ -47,6 +47,19 @@ uint nr_e4m3_encode4(f16vec4 v) {
            (nr_e4m3_encode(v.w) << 24);
 }
 
+// Packed two-byte decode/encode for finite e4m3 activations (clamped to +-448, never NaN).
+// Bit-identical to nr_e4m3_decode / nr_e4m3_encode over all 254 finite codes.
+f16vec2 nr_e4m3_decode2_fast(uint u) {
+    const uint b = (u & 0x00FFu) | ((u & 0xFF00u) << 8);
+    const uint h = ((b & 0x00800080u) << 8) | ((b & 0x007F007Fu) << 7);
+    return unpackFloat2x16(h) * f16vec2(256.0hf);
+}
+uint nr_e4m3_encode2_fast(f16vec2 v) {
+    const uint bits = packFloat2x16(v * f16vec2(1.0 / 256.0));
+    const uint p = ((bits & 0x80008000u) >> 8) | ((bits & 0x7F807F80u) >> 7);
+    return (p & 0xFFu) | ((p >> 8) & 0xFF00u);
+}
+
 // NR_QUANT_F16_ONLY=1 (diagnostic, off by default): keep the clamp to +-448 and stop rounding onto the e4m3 grid, so a
 // value leaves at the precision of the f16 it is stored in. The picture changes; this measures what the rounding costs.
 #ifndef NR_QUANT_F16_ONLY

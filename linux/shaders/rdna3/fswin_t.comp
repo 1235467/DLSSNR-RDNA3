@@ -1543,7 +1543,7 @@ layout(set = 0, binding = 0, std430) NR_COH    buffer ActE4M3 { NR_E4M3 act_e4m3
 // NR_ACT8: the same activation arena as binding 0, addressed as e4m3 code bytes. A plain C=32
 // layer holds its input (pc.in8) and output (pc.out8) tensor one byte an element; the layers on
 // either side of a pre/post/dsp/fusedup boundary stay two-byte f16.
-layout(set = 0, binding = 16 + 0, std430) coherent buffer ActS8 { uint8_t act8[]; };
+layout(set = 0, binding = 16 + 0, std430) NR_COH    buffer ActS8 { uint act8[]; };
 #endif
 #endif
 // A C=32 tensor read four codes at a time. Defined for every pipeline, because fswin_body.glsl is

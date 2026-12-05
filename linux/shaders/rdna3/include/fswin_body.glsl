@@ -549,8 +549,15 @@
             const uint saddr=pc.blend_s_off+(stile*uint(NR_CF)+uint(k))*256u+slot*16u+rbase;
             fe4m3vec4 pv4[2], sv4[2];
             for (int v=0;v<2;++v) {
+#if NR_ACT8 && defined(NR_FUSED_IMAGE_OUTPUT)
+                if ((pc.o_off & 1u) != 0u) pv4[v]=NR_A8_GET4_U32(act8, paddr + uint(v)*4u);
+                else                       pv4[v]=blend_e4m3x4[paddr/4u+uint(v)];
+                if ((pc.o_off & 2u) != 0u) sv4[v]=NR_A8_GET4_U32(act8, saddr + uint(v)*4u);
+                else                       sv4[v]=blend_e4m3x4[saddr/4u+uint(v)];
+#else
                 pv4[v]=blend_e4m3x4[paddr/4u+uint(v)];
                 sv4[v]=blend_e4m3x4[saddr/4u+uint(v)];
+#endif
             }
 #endif
 #if NR_POST_BLEND_PK && NR_BLEND_VECTOR_LOAD
@@ -638,7 +645,7 @@
             }
 #else
 #if NR_ACT8
-            if ((pc.o_off & 1u) != 0u) { NR_A8_LOAD16(xb[m][k], act8, tbase[m] + uint(k) * 256u) } else
+            if ((pc.o_off & 1u) != 0u) { NR_A8_LOAD16_U32(xb[m][k], act8, tbase[m] + uint(k) * 256u) } else
 #endif
             NR_LOAD_B(xb[m][k], act_e4m3, tbase[m] + uint(k) * 256u, 16u);
 #endif
@@ -3169,7 +3176,7 @@
 #if NR_IMAGE
             if (!NR_TOOB((tok0 + uint(m) * 16u) / 16u))
 #if NR_ACT8
-            if ((pc.o_off & 2u) != 0u) { NR_A8_STORE_ACC16_COL(of, act8,
+            if ((pc.o_off & 2u) != 0u) { NR_A8_STORE_ACC16_COL_U32(of, act8,
                              (pc.o_off & ~3u) + nr_tile_base((tok0 + uint(m) * 16u) / 16u)
                              + uint(n) * 256u, 16u) } else
 #endif

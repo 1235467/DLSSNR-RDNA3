@@ -37,7 +37,8 @@ non-matrix C=32 image work.
 | C=32 activations as 1-byte e4m3: six pipelines, a per-key table, `coherent` | `a7185c9` | profile 186.17 → 171.63 ms (−7.8 %); pre −13.7 %, post −10.8 %, `32nh` −6.1 %. VALU rises 10–28 %, the bytes each access moves halve: the kernels were on the memory side, not the ALU side. |
 | the persistent MLP's hidden fragment streams into the middle product instead of living in 32 fragments | `a905b7d` | scratch 235/269/272/227/272/275 → 42/73/78/37/76/81; the six kernels −13.0 % against the rest of the frame; frame −3.9 / −3.0 / −4.2 %. |
 | `NR_ACT_ALT=7`: the C=32 activation's Horner steps with the FMA operands swapped | `32a2b43` | profile −1.7 %; pre −4.3 %, post −4.8 %, `32nh` −3.2 %. |
-| `NR_PROJW_MIN_TOKENS=640` (1080p ViT contraction/projection on `gemmprojw`) + `NR_ACT_ALT=7` on `fswindsp32nh`/`fswinfusedup32{,nh}` + `NR_ACT8=1` on `fswinfusedup32` | this commit | 1080p ViT sum −0.23 ms on small (4.912 → 4.683 ms; profile 24.452 → 24.173 ms) and −0.22 ms on big (4.928 → 4.709 ms); 1440p/4K already used `gemmprojw`. Both models EXACT, layers identical. |
+| `NR_PROJW_MIN_TOKENS=640` (1080p ViT contraction/projection on `gemmprojw`) + `NR_ACT_ALT=7` on `fswindsp32nh`/`fswinfusedup32{,nh}` + `NR_ACT8=1` on `fswinfusedup32` | `817ee21` | 1080p ViT sum −0.23 ms on small (4.912 → 4.683 ms; profile 24.452 → 24.173 ms) and −0.22 ms on big (4.928 → 4.709 ms); 1440p/4K already used `gemmprojw`. Both models EXACT, layers identical. |
+| `NR_ACT_ALT=7` on the six persistent C=64/128/256 pipelines + vectorized `uint[]` L1-cached `NR_ACT8` wired in `NrSession::build()` (excluding `fswinimagepost32`) | this commit | Big 4K profile 164.54 → 160.05 ms (−4.5 ms); big `--perf 20`: 41.8 / 71.4 / 162.0 ms; small `--perf 20`: 24.4 / 40.6 / 93.5 ms (1080p profile ~23.8–24.0 ms). Both models EXACT, layers identical. |
 | the e4m3 clamp dropped where the value is bounded, plus the code encoder and the byte tile helpers | `ea55ec4`, `faf3270`, `4b5805d` | fewer instructions; the speed is in the noise on the big model, and the helpers are the base the 8-bit activations are built on (tile test: 0 of 512 A, 0 of 512 B, 0 of 256 accumulator stores and loads). |
 
 ## What did not pay
@@ -65,6 +66,8 @@ non-matrix C=32 image work.
 | ViT GEMMs | already 60–80 % of their issue budget on the matrix pipe; the headroom in expand and QKV is the activation/quantise epilogue, fixed by EXACT |
 | `vitattn` fifth wave | reachable at 129 VGPR and 7 waves, but 6–14 % slower: each wave re-reads K/V for its 16 queries |
 | `attn`'s 117 spills | the previous head's epilogue is kept across the next head's QKV; the ceiling is 0.1–0.2 ms at 4K (0.12 % of the frame) and the fix is a pipelining restructure |
+| `NR_PERSIST_WG_64/128/256` tuned for 40 CU & `NR_REMAP_VIT=0/1/2/4` | ABAB flat within 10 us; mismatched ViT remap stalls tile-chained consumers |
+| 8-bit `NR_ACT8` on `fswinimagepost32` | `fswinimagepreds32nh` saves 0.05 ms writing 8-bit, but `fswinimagepost32` loses 0.16 ms decoding 64 bytes/lane (VALU/latency bound); excluded from `act8` |
 
 ## What the changes rest on
 
