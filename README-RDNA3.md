@@ -86,7 +86,8 @@ the 2.9 GHz ceiling while the card reaches 81 to 91 °C, so expect the times to 
 the power limit of the machine. All twenty runs were EXACT against the goldens.
 
 The 4K profile of every kernel and the 1080p instruction mix, peak VGPRs and spills are in
-[docs/PROFILE-8060S.md](docs/PROFILE-8060S.md).
+[docs/PROFILE-8060S.md](docs/PROFILE-8060S.md). What was tried since, what paid and what did not, with
+the commits and numbers, is in [docs/OPTIMIZATION-8060S.md](docs/OPTIMIZATION-8060S.md).
 
 ## Companion project
 
