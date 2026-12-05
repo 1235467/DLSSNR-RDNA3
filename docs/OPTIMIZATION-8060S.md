@@ -17,7 +17,11 @@ work (the same 41.81 / 42.17 / 42.85 dB against NVIDIA with the dynamic helper o
 | total | | **−12.1 %** | **−14.8 %** | **−16.6 %** | **−13.7 %** |
 
 The small model's baseline was 28.6 / 46.8 / 110.8 ms; it shares every shader change. At `a905b7d` it is
-25.4 / 42.6 / 102.3 ms (three-run medians), −11.2 / −9.0 / −7.7 % against that baseline.
+25.4 / 42.6 / 102.3 ms (three-run medians), −11.2 / −9.0 / −7.7 % against that baseline; with
+`NR_PROJW_MIN_TOKENS=640` and the C=32 `ACT_ALT`/`ACT8` alignment below, its 1080p profile sum drops
+from 24.452 to 24.173 ms (single-run `--perf 20`: 24.6 / 40.2 / 93.3 ms). At 1080p the small model's
+~624 GFLOPs alone need ~10.5 ms of pure WMMA at 59.4 TFLOPS peak, plus ~5–6.5 ms of software
+e4m3/activation VALU on the same SIMD32 pipe, putting 15 ms below the zero-stall bit-exact floor.
 
 At 1080p the remaining time is 19.56 ms in the six persistent C=64/128/256 Swin kernels (46.2 %),
 13.95 ms in the six C=32 kernels including the image pre/post blocks (32.9 %), and 8.86 ms in the ViT,
@@ -33,6 +37,7 @@ non-matrix C=32 image work.
 | C=32 activations as 1-byte e4m3: six pipelines, a per-key table, `coherent` | `a7185c9` | profile 186.17 → 171.63 ms (−7.8 %); pre −13.7 %, post −10.8 %, `32nh` −6.1 %. VALU rises 10–28 %, the bytes each access moves halve: the kernels were on the memory side, not the ALU side. |
 | the persistent MLP's hidden fragment streams into the middle product instead of living in 32 fragments | `a905b7d` | scratch 235/269/272/227/272/275 → 42/73/78/37/76/81; the six kernels −13.0 % against the rest of the frame; frame −3.9 / −3.0 / −4.2 %. |
 | `NR_ACT_ALT=7`: the C=32 activation's Horner steps with the FMA operands swapped | `32a2b43` | profile −1.7 %; pre −4.3 %, post −4.8 %, `32nh` −3.2 %. |
+| `NR_PROJW_MIN_TOKENS=640` (1080p ViT contraction/projection on `gemmprojw`) + `NR_ACT_ALT=7` on `fswindsp32nh`/`fswinfusedup32{,nh}` + `NR_ACT8=1` on `fswinfusedup32` | this commit | 1080p ViT sum −0.23 ms on small (4.912 → 4.683 ms; profile 24.452 → 24.173 ms) and −0.22 ms on big (4.928 → 4.709 ms); 1440p/4K already used `gemmprojw`. Both models EXACT, layers identical. |
 | the e4m3 clamp dropped where the value is bounded, plus the code encoder and the byte tile helpers | `ea55ec4`, `faf3270`, `4b5805d` | fewer instructions; the speed is in the noise on the big model, and the helpers are the base the 8-bit activations are built on (tile test: 0 of 512 A, 0 of 512 B, 0 of 256 accumulator stores and loads). |
 
 ## What did not pay
