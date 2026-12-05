@@ -26,7 +26,9 @@
   },
   "fswin32nh": {
    "add": [
-    "NR_SACT=1"
+    "NR_SACT=1",
+    "NR_FIXP=1",
+    "NR_VOMERGE=1"
    ]
   },
   "fswin64": {
@@ -71,7 +73,9 @@
   },
   "fswindsp32nh": {
    "add": [
-    "NR_SACT=1"
+    "NR_SACT=1",
+    "NR_FIXP=1",
+    "NR_VOMERGE=1"
    ]
   },
   "fswindsp64": {
@@ -116,6 +120,13 @@
   "fswinimagepreds32": {
    "add": [
     "NR_SACT=1"
+   ]
+  },
+  "fswinimagepreds32nh": {
+   "add": [
+    "NR_SACT=1",
+    "NR_FIXP=1",
+    "NR_VOMERGE=1"
    ]
   },
   "fswinp128": {

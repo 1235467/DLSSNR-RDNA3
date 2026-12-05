@@ -2358,7 +2358,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                           s.block, s.layer);
             const int C = pre || post ? 32 : s.C;
             const int heads = pre || post ? 1 : s.heads;
-            const int H = 4 * C, Hg = H / heads;
+#ifndef NR_MLP_RATIO
+#define NR_MLP_RATIO 4
+#endif
+            const int H = NR_MLP_RATIO * C, Hg = H / heads;
             const int Kc = heads > 1 ? C : H;
             PushFSwin p{};
 #if NR_INT4
@@ -4395,10 +4398,10 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                     // and K rows, and the context are register operands in every C=32 kernel. V
                     // is X . Wv^T with the weight tile as the B operand (NR_V_SWAP): plain.
                     if(k=="fswinimagepreds32" || k=="fswinimagepost32" || k=="fswinfusedup32")
-                        swap_odd_rows(p.e_off,128,32);
+                        swap_odd_rows(p.e_off,size_t(NR_MLP_RATIO)*32u,32);
                     else if(k!="fswin32" && k!="fswinds32" && k!="fswindsp32")
                         throw std::runtime_error("kswap: unknown C=32 Swin kernel "+k);
-                    swap_odd_rows(p.ct_off,32,128);
+                    swap_odd_rows(p.ct_off,32,size_t(NR_MLP_RATIO)*32u);
                     swap_odd_rows(p.qkv_off,64,32);
                     swap_odd_rows(p.op_off,32,32);
                 } else {
@@ -4408,7 +4411,7 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                         if(k.size()>=suffix.size() && k.compare(k.size()-suffix.size(),suffix.size(),suffix)==0) C=c;
                     }
                     if(!C) throw std::runtime_error("kswap: unknown Swin kernel "+k);
-                    swap_odd_rows(p.mid_off,C,128);
+                    swap_odd_rows(p.mid_off,C,size_t(NR_MLP_RATIO)*32u);
                     C=0;
                 }
                 continue;
@@ -4418,8 +4421,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
                 PushFSwin p{};
                 if(pd.push.size()<sizeof p) throw std::runtime_error("packed C32 push mismatch");
                 std::memcpy(&p,pd.push.data(),sizeof p);
-                pack_matrix(p.e_off,128,32);
-                pack_matrix(p.ct_off,32,128);
+                pack_matrix(p.e_off,size_t(NR_MLP_RATIO)*32u,32);
+                pack_matrix(p.ct_off,32,size_t(NR_MLP_RATIO)*32u);
                 pack_matrix(p.qkv_off,96,32);
                 pack_matrix(p.op_off,32,32);
                 continue;
@@ -4435,8 +4438,8 @@ int NrSession::build(int argc, char** argv, const std::vector<Step>* prepared_pl
 #if NR_INT4
             if (!g_swi4_eoff.count(p.e_off))   // int4 mixed: an int4 expansion is a record, not a matrix
 #endif
-            pack_matrix(p.e_off,4*C,C);
-            pack_matrix(p.mid_off,C,128);
+            pack_matrix(p.e_off,size_t(NR_MLP_RATIO)*C,C);
+            pack_matrix(p.mid_off,C,size_t(NR_MLP_RATIO)*32u);
             pack_matrix(p.ct_off,C,C);
             pack_matrix(p.qkv_off,3*C,C);
             pack_matrix(p.op_off,C,C);
