@@ -677,7 +677,23 @@
 #endif
 
 #if NR_HEADS > 1
-    // Expand and middle are fused **per group**, because the middle is block
+    // NR_MID_STREAM: consume each hidden fragment into the middle product as
+    // the expansion quantises it, instead of keeping the whole group's `eqg`
+    // alive. At C=64 the eight hidden fragments of a wave are 32 e4m3
+    // fragments, 128 VGPRs, and the expansion's own 16 accumulators are
+    // another 128: the two together are the 235 scratch instructions
+    // fswinpds64 spilled. Streaming replaces the 128 registers of `eqg` with
+    // the middle's accumulators, which already existed and are 64
+    // (NR_DF*NR_MF), and feeds each hidden fragment straight into the MMA for
+    // its k. Every accumulator still reduces k in ascending order, so the
+    // arithmetic is unchanged.
+#ifndef NR_MID_STREAM
+#define NR_MID_STREAM 0
+#endif
+#if NR_MID_STREAM && (!NR_HWAVES || (NR_PACKED_DENSE & 1))
+#error "NR_MID_STREAM streams into the plain head-split middle product: needs NR_HWAVES and NR_PACKED_DENSE 0"
+#endif
+// Expand and middle are fused **per group**, because the middle is block
     // diagonal: output group g reduces only hidden group g. Computing the whole
     // hidden first would hold H/16 operand fragments live - 64 of them, 128
     // VGPRs, at C=256 - where one group at a time holds (H/heads)/16, which is
@@ -689,7 +705,9 @@
     NR_FRAG_B mq[NR_MF][NR_CF];
     for (int g = 0; g < NR_HEADS; ++g) {
 #endif
+#if !NR_MID_STREAM
         NR_FRAG_B eqg[NR_MF][NR_HGF];
+#endif
 #if NR_HWAVES
 #ifndef NR_EXPAND_GROUP
 #define NR_EXPAND_GROUP 2
@@ -718,6 +736,18 @@
         // C=256 (16 steps) is rolled already.
 #ifndef NR_EXPAND_KLOOP
 #define NR_EXPAND_KLOOP
+#endif
+#if NR_MID_STREAM
+        // One hidden group's fragments and the middle's accumulators, instead of
+        // every hidden fragment of the wave. `eqp` is written and consumed one
+        // expansion pair at a time, so it never holds a whole group.
+        NR_FRAG_B eqp[NR_MF][NR_EXPAND_GROUP];
+        NR_ACCF nr_mid_acc[NR_DF][NR_MF];
+        for (int n = 0; n < NR_DF; ++n)
+            for (int m = 0; m < NR_MF; ++m) nr_mid_acc[n][m] = NR_ACCZERO;
+#define NR_EQG(m, k) eqp[m][(k) - h]
+#else
+#define NR_EQG(m, k) eqg[m][k]
 #endif
         for (int h = 0; h < NR_HGF; h += NR_EXPAND_GROUP) {
             NR_ACCF a[NR_EXPAND_GROUP][NR_MF];
@@ -832,32 +862,32 @@
                         for (int m = 0; m < NR_MF; ++m) NR_RND(a[p][m])
             }
 #endif
-            for (int p = 0; p < NR_EXPAND_GROUP; ++p)
+            for (int p = 0; p < NR_EXPAND_GROUP; ++p) {
             for (int m = 0; m < NR_MF; ++m) NR_MG(m)
 #if NR_ACTIVATION_LUT
                 for(int c=0;c<8;c+=2) {
                     const fe4m3vec2 qp=nr_act_lookup(NR_N2_EQ(a[p][m][c],a[p][m][c+1]));
-                    NR_OPPUT(eqg[m][h+p], c, qp)
+                    NR_OPPUT(NR_EQG(m, h+p), c, qp)
                 }
 #elif NR_ACT_F32
                 for (int c = 0; c < 8; c += 2) {
                     const fe4m3vec2 qp = nr_quant_pair32(vec2(
                         NR_ACTP(a[p][m][c], c), NR_ACTP_B(a[p][m][c + 1], c + 1)));
-                    NR_OPPUT(eqg[m][h + p], c, qp)
+                    NR_OPPUT(NR_EQG(m, h + p), c, qp)
                 }
 #elif NR_ACT_PACKED
 #if NR_QBATCH_ON
-                NR_QBLOCK8(eqg[m][h + p], a[p][m])
+                NR_QBLOCK8(NR_EQG(m, h + p), a[p][m])
 #else
                 for (int c = 0; c < 8; c += 2) {
                     const f16vec2 v = nr_act2(NR_N2_EQ(a[p][m][c],
                                                        a[p][m][c + 1]));
 #if NR_QUANT_PAIRED
                     fe4m3vec2 qp = nr_quant_pair(v);
-                    NR_OPPUT(eqg[m][h + p], c, qp)
+                    NR_OPPUT(NR_EQG(m, h + p), c, qp)
 #else
-                    eqg[m][h + p][c]     = nr_quant_e4m3(v.x);
-                    eqg[m][h + p][c + 1] = nr_quant_e4m3(v.y);
+                    NR_EQG(m, h + p)[c]     = nr_quant_e4m3(v.x);
+                    NR_EQG(m, h + p)[c + 1] = nr_quant_e4m3(v.y);
 #endif
                 }
 #endif
@@ -867,13 +897,29 @@
                     fe4m3vec2 qp = nr_quant_pair(f16vec2(
                         NR_F16(nr_act(a[p][m][c])),
                         NR_F16(nr_act(a[p][m][c + 1]))));
-                    NR_OPPUT(eqg[m][h + p], c, qp)
+                    NR_OPPUT(NR_EQG(m, h + p), c, qp)
                 }
 #else
                 for (int c = 0; c < 8; ++c)
-                    eqg[m][h + p][c] = nr_quant_e4m3(NR_F16(nr_act(a[p][m][c])));
+                    NR_EQG(m, h + p)[c] = nr_quant_e4m3(NR_F16(nr_act(a[p][m][c])));
 #endif
 #endif
+#if NR_MID_STREAM
+            // This row's k straight into the middle's accumulators; k still
+            // ascends because h and p do, and the weight tile is the one the
+            // k-at-once loop below would have loaded for the same (nf, k).
+            {
+                for (int n = 0; n < NR_DF; ++n) {
+                    const int nf = g * NR_DF + n;
+                    NR_OPA wf;
+                    NR_LOAD_A(wf, NR_WARENA,
+                              NR_TILE(pc.mid_off, uint(nf) * 16u, uint(h + p) * 16u,
+                                      uint(NR_HG)), 16u);
+                    for (int m = 0; m < NR_MF; ++m) NR_MG(m) NR_MMA(nr_mid_acc[n][m], wf, eqp[m][p]);
+                }
+            }
+#endif
+            }
         }
 #else
         for (int h = 0; h < NR_HGF; ++h) {
@@ -968,6 +1014,9 @@
 #if (NR_PACKED_DENSE & 1) && NR_HWAVES
             NR_ACCF a[NR_MF];
             for(int m=0;m<NR_MF;++m) a[m]=nr_mid_acc[n][m];
+#elif NR_MID_STREAM
+            NR_ACCF a[NR_MF];
+            for (int m = 0; m < NR_MF; ++m) a[m] = nr_mid_acc[n][m];
 #else
             NR_ACCF a[NR_MF];
             for (int m = 0; m < NR_MF; ++m) a[m] = NR_ACCZERO;
