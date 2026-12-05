@@ -16,7 +16,8 @@ work (the same 41.81 / 42.17 / 42.85 dB against NVIDIA with the dynamic helper o
 | persistent MLP streamed through the middle product | `a905b7d` | **42.3** | **74.0** | **171.8** | 164.54 |
 | total | | **−12.1 %** | **−14.8 %** | **−16.6 %** | **−13.7 %** |
 
-The small model's baseline was 28.6 / 46.8 / 110.8 ms; it shares every shader change.
+The small model's baseline was 28.6 / 46.8 / 110.8 ms; it shares every shader change. At `a905b7d` it is
+25.4 / 42.6 / 102.3 ms (three-run medians), −11.2 / −9.0 / −7.7 % against that baseline.
 
 At 1080p the remaining time is 19.56 ms in the six persistent C=64/128/256 Swin kernels (46.2 %),
 13.95 ms in the six C=32 kernels including the image pre/post blocks (32.9 %), and 8.86 ms in the ViT,
