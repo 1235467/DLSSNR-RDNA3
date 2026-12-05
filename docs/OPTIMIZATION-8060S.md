@@ -52,6 +52,13 @@ non-matrix C=32 image work.
 | packed 16-bit for the C=32 image blocks | the ISA has 0 to 16 packed ops against 9 to 12 % scalar f16; the weight is f32 arithmetic, cndmask and scheduling, so the direction does not exist here |
 | persistent `NR_EXPAND_GROUP`, `NR_FWAVES`, `NR_EXPAND_KLOOP`, `NR_PERSIST_ONE` | all negative or noise; only the source-level stream (`a905b7d`) paid |
 | the int4 check | identical 41.81 / 42.17 / 42.85 dB before and after this work, so its failure is the dynamic helper or its golden, not these changes |
+| C=64 LDS occupancy (16/18/20/24/32 KB pads) | 18 KB +17.7 %, 20 KB +20.8 %, 24 KB +33.4 %: 256 VGPR already caps C=64 at the same 4 waves/SIMD as 16 KB, so halving LDS would not raise it and the 8 KB rewrite's +64 VGPR could only make it worse |
+| pre/post one wave and `NR_IMGOUT_REGS=0` | `NR_FWAVES=1` +44 % (pre) and +52 % (post); `NR_IMGOUT_REGS=0` +10 %; the image I/O is at most 0.13 ms, the 7 ms is the C=32 body at 104 ns a window |
+| u32 decode packing | 8 % fewer instructions and no time: the C=32 body runs at 27 % issue, so instruction count is not the limit |
+| VGPR diet for a fifth C=32 wave | live set 224–240, 204 unreachable; best 224–232 is still four waves; the 64-VGPR QK accumulator would need online softmax, which changes the bits |
+| ViT GEMMs | already 60–80 % of their issue budget on the matrix pipe; the headroom in expand and QKV is the activation/quantise epilogue, fixed by EXACT |
+| `vitattn` fifth wave | reachable at 129 VGPR and 7 waves, but 6–14 % slower: each wave re-reads K/V for its 16 queries |
+| `attn`'s 117 spills | the previous head's epilogue is kept across the next head's QKV; the ceiling is 0.1–0.2 ms at 4K (0.12 % of the frame) and the fix is a pipelining restructure |
 
 ## What the changes rest on
 
@@ -66,8 +73,15 @@ non-matrix C=32 image work.
 - **The stream.** `NR_MID_STREAM` only moves where the hidden fragment lives; VGPR and LDS are unchanged
   and the frame is bit-identical.
 
-## Next
+## Closed
 
-The `fswinpds64`/`fswinpup64` pair reaches about 44 % of the matrix peak, held by LDS occupancy (8 KB a
-wave, four waves a SIMD, both 64-token buffers live in the same stage). That is the largest matrix gap
-left. Next after it is the C=32 image pre/post path, about 7 ms at 1080p of work that is not matrix.
+Every line that was still open when this record was first written has since been measured and closed:
+the C=64 LDS occupancy (the VGPR ceiling matches the LDS one), the image pre/post path (the image I/O
+is 0.13 ms; the rest is the C=32 body), the VGPR diet for a fifth C=32 wave (204 is unreachable without
+changing the arithmetic), the ViT GEMMs and both ViT attention candidates.
+
+What is left is latency, not throughput: the C=32 body issues at about 27 % of its budget with the live
+set at 224–240 VGPR, and the waves that would hide it are capped by the same 256 VGPR. Reaching 23 ms at
+1080p means changing the arithmetic (online softmax, approximate activations) or the architecture, both
+outside this branch's EXACT rule. The 12 to 17 % in the table at the top is what strict bit-exactness
+buys on this card.
