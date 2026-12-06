@@ -97,10 +97,11 @@ def main():
     from dlssnr.model import NRNet
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    burst_dirs = sorted(p for p in args.bursts_dir.iterdir() if p.is_dir() and (p / "meta.json").is_file())
+    burst_dirs = sorted(p.parent for p in args.bursts_dir.rglob("meta.json") if p.is_file())
     if not burst_dirs:
         raise SystemExit(f"No burst_XXXX directories found under {args.bursts_dir}")
 
+    print(f"Found {len(burst_dirs)} bursts under {args.bursts_dir}")
     print(f"Loading 4K teacher weights from {args.teacher_pack} ...")
     weights = load_nrmodel_as_weights(args.teacher_pack, network="ht")
     device = torch.device(args.device)
@@ -109,7 +110,9 @@ def main():
 
     t0 = time.time()
     for idx, bdir in enumerate(burst_dirs, 1):
-        out_file = args.out_dir / f"{bdir.name}.pt"
+        rel_parts = bdir.relative_to(args.bursts_dir).parts
+        stem = "__".join(rel_parts) if rel_parts else bdir.name
+        out_file = args.out_dir / f"{stem}.pt"
         if out_file.exists() and not args.overwrite:
             print(f"[{idx}/{len(burst_dirs)}] skip existing {out_file.name}")
             continue

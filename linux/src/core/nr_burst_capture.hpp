@@ -38,6 +38,25 @@ extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int vKey);
 namespace nr {
 namespace burst {
 
+inline std::atomic<uint32_t> g_serial{0};
+
+inline uint32_t scan_max_serial(const std::string& dir) {
+    uint32_t hi = 0;
+    std::error_code ec;
+    const auto base = nr::u8::path(dir);
+    if (!std::filesystem::exists(base, ec)) return 0;
+    for (const auto& e : std::filesystem::directory_iterator(base, ec)) {
+        if (ec) break;
+        const std::string name = nr::u8::text(e.path().filename());
+        if (name.size() > 6 && name.compare(0, 6, "burst_") == 0) {
+            char* end = nullptr;
+            unsigned long v = std::strtoul(name.c_str() + 6, &end, 10);
+            if (end && *end == '\0' && v > hi && v < 100000000ul) hi = uint32_t(v);
+        }
+    }
+    return hi;
+}
+
 struct Config {
     bool enabled = false;
     bool passthrough = false;
@@ -76,9 +95,12 @@ struct Config {
 #else
                 c.trigger_file = "/tmp/nr_burst_go";
 #endif
-            nr::logf("[nr] burst capture enabled: dir=%s frames=%u every=%llu max=%u passthrough=%d trigger=%s",
+            const uint32_t existing = scan_max_serial(c.dir);
+            uint32_t cur = g_serial.load();
+            while (cur < existing && !g_serial.compare_exchange_weak(cur, existing)) {}
+            nr::logf("[nr] burst capture enabled: dir=%s frames=%u every=%llu max=%u passthrough=%d trigger=%s next=%04u",
                      c.dir.c_str(), c.frames, (unsigned long long)c.every, c.max_bursts,
-                     int(c.passthrough), c.trigger_file.c_str());
+                     int(c.passthrough), c.trigger_file.c_str(), g_serial.load() + 1);
             return c;
         }();
         return cfg;
@@ -104,8 +126,8 @@ struct Job {
     bool depth_inverted = false;
     uint64_t feature = 0;
     std::vector<FrameMeta> meta;
-    std::vector<uint8_t> color_bytes;
-    std::vector<uint8_t> mv_bytes;
+    const uint8_t* mapped = nullptr;
+    VkDeviceSize cstride = 0, mstride = 0, mv_base = 0;
 };
 
 inline void write_job(const Job& j) {
@@ -118,18 +140,18 @@ inline void write_job(const Job& j) {
         nr::logf("[nr] burst: failed to create %s (%s)", root.string().c_str(), ec.message().c_str());
         return;
     }
-    const size_t cstride = size_t(j.W) * j.H * j.cbpp;
-    const size_t mstride = size_t(j.mvw) * j.mvh * j.mbpp;
+    const size_t raw_c = size_t(j.W) * j.H * j.cbpp;
+    const size_t raw_m = size_t(j.mvw) * j.mvh * j.mbpp;
     for (uint32_t i = 0; i < j.nframes; ++i) {
         char name[32];
         std::snprintf(name, sizeof name, "f%u_color.bin", i);
         if (FILE* f = nr::u8::fopen((root / name).string().c_str(), "wb")) {
-            std::fwrite(j.color_bytes.data() + i * cstride, 1, cstride, f);
+            std::fwrite(j.mapped + i * j.cstride, 1, raw_c, f);
             std::fclose(f);
         }
         std::snprintf(name, sizeof name, "f%u_mv.bin", i);
         if (FILE* f = nr::u8::fopen((root / name).string().c_str(), "wb")) {
-            std::fwrite(j.mv_bytes.data() + i * mstride, 1, mstride, f);
+            std::fwrite(j.mapped + j.mv_base + i * j.mstride, 1, raw_m, f);
             std::fclose(f);
         }
     }
@@ -166,8 +188,6 @@ inline void write_job(const Job& j) {
     nr::logf("[nr] burst %04u written (%ux%u, %u frames -> %s)", j.serial, j.W, j.H, j.nframes, root.string().c_str());
 }
 
-inline std::atomic<uint32_t> g_serial{0};
-
 struct State {
     nrvk::Buffer buf{};
     bool coherent = false;
@@ -185,13 +205,19 @@ struct State {
     uint32_t taken = 0;
     std::unique_ptr<Job> pending;
     std::shared_ptr<std::atomic<bool>> busy = std::make_shared<std::atomic<bool>>(false);
+    std::thread writer;
 
     static constexpr uint64_t kGiveUp = 600;
+
+    ~State() {
+        if (writer.joinable()) writer.join();
+    }
 
     bool enabled() const { return Config::get().enabled; }
     bool passthrough_enabled() const { const auto& c = Config::get(); return c.enabled && c.passthrough; }
 
     void destroy(nrvk::Context& ctx) {
+        if (writer.joinable()) writer.join();
         if (buf.handle) ctx.destroy(buf);
     }
 
@@ -199,6 +225,7 @@ struct State {
 
     bool allocate(nrvk::Context& ctx, VkDeviceSize n) {
         if (buf.handle && buf.bytes >= n) return true;
+        if (writer.joinable()) writer.join();
         if (buf.handle) ctx.destroy(buf);
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = n;
@@ -302,23 +329,20 @@ struct State {
             return;
         }
         auto j = std::move(pending);
-        const size_t raw_c = size_t(j->W) * j->H * j->cbpp;
-        const size_t raw_m = size_t(j->mvw) * j->mvh * j->mbpp;
-        j->color_bytes.resize(raw_c * j->nframes);
-        j->mv_bytes.resize(raw_m * j->nframes);
-        for (uint32_t i = 0; i < j->nframes; ++i) {
-            std::memcpy(j->color_bytes.data() + i * raw_c, m + i * cstride, raw_c);
-            std::memcpy(j->mv_bytes.data() + i * raw_m, m + mv_base + i * mstride, raw_m);
-        }
+        j->mapped = m;
+        j->cstride = cstride;
+        j->mstride = mstride;
+        j->mv_base = mv_base;
         j->serial = ++g_serial;
         ++taken;
         phase = Idle;
-        busy->store(true);
+        if (writer.joinable()) writer.join();
+        busy->store(true, std::memory_order_release);
         auto flag = busy;
-        std::thread([flag, owned = std::move(j)]() mutable {
+        writer = std::thread([flag, owned = std::move(j)]() mutable {
             try { write_job(*owned); } catch (...) { nr::logf("[nr] burst: writer thread threw"); }
-            flag->store(false);
-        }).detach();
+            flag->store(false, std::memory_order_release);
+        });
     }
 
     // Call right before the neural pass (or before passthrough copy) with both colour and motion
@@ -328,7 +352,7 @@ struct State {
         const auto& cfg = Config::get();
         if (!cfg.enabled) return;
         poll_done(ctx, recording);
-        if (phase == Waiting || busy->load() || taken >= cfg.max_bursts) return;
+        if (phase == Waiting || busy->load(std::memory_order_acquire) || taken >= cfg.max_bursts) return;
 
         const uint32_t cb = incheck::colour_bpp(frame.format);
         const uint32_t mb = incheck::motion_bpp(engine.motion.format);
