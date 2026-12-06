@@ -92,14 +92,29 @@ def _run_net_streaming(net, padded_in: torch.Tensor, controls) -> torch.Tensor:
         skip = skip_src[i]
         skip_val = None if skip is None else outputs[skip]
         prev = outputs[i - 1] if i > 0 else None
+        # Free dead references BEFORE executing layer so peak VRAM (especially PostBlock at 4K) is minimized
+        if i > 0 and last_use[i - 1] <= i:
+            del outputs[i - 1]
+        if skip is not None and last_use[skip] <= i and skip in outputs:
+            del outputs[skip]
+        if i == 2 and 0 in outputs and isinstance(outputs[0], tuple):
+            # Drop PreBlock's pooled half-res tensor (only used by layer 1); keep only skip[1] for PostBlock
+            outputs[0] = (None, outputs[0][1])
+
         if spec.kind == "PreBlock":
             out = layer(padded_in)
+            net.layers[0]._history_padded = None
         elif spec.kind == "PostBlock":
             p = prev[0] if isinstance(prev, tuple) else prev
             s = skip_val[1] if isinstance(skip_val, tuple) else skip_val
+            del prev, skip_val
+            if padded_in.device.type == "cuda":
+                torch.cuda.empty_cache()
             out = layer(p, s, padded_in)
+            del p, s
         elif spec.kind == "SplitFfwdProj":
             out = layer(prev)
+            del prev, skip_val
         else:
             p = prev[0] if isinstance(prev, tuple) else prev
             if spec.kind == "DecInputUpsample" and isinstance(skip_val, tuple):
@@ -111,6 +126,7 @@ def _run_net_streaming(net, padded_in: torch.Tensor, controls) -> torch.Tensor:
                     out = layer(p, skip_val[1])
             else:
                 out = layer(p, skip_val)
+            del p, prev, skip_val
         outputs[i] = out
         for k in list(outputs.keys()):
             if k < i and last_use[k] <= i:
@@ -218,20 +234,22 @@ def main():
             if prev_out_4k is None or resets[t]:
                 hist_4k = None
             else:
-                hist_4k = warp_history(prev_out_4k, mv_4k)
+                hist_4k = warp_history(prev_out_4k.to(device), mv_4k)
 
-            # Frame-varying seed matching temporal mode
-            out_4k = run_teacher_frame(net, cur_4k, hist_4k, controls, seed=t, amp_dtype=amp_dtype)
-            prev_out_4k = out_4k
-
+            # Downsample input & MV now, then free mv_4k / prev_out_4k from GPU before 4K teacher runs
             in_frames.append(lanczos_resize(cur_4k[0], in_h, in_w))
-            tg_frames.append(lanczos_resize(out_4k[0], tg_h, tg_w))
-
-            # Nearest-sampled MV for student input resolution (matching motion_point=true)
             mv_small = F.interpolate(mv_4k, size=(in_h, in_w), mode="nearest")[0]
             mv_small[0] *= float(in_w) / float(W)
             mv_small[1] *= float(in_h) / float(H)
             mv_frames.append(mv_small.cpu().to(torch.float16))
+            del mv_4k, mv_small
+
+            # Frame-varying seed matching temporal mode
+            out_4k = run_teacher_frame(net, cur_4k, hist_4k, controls, seed=t, amp_dtype=amp_dtype)
+            del cur_4k, hist_4k
+            prev_out_4k = out_4k.cpu()
+            tg_frames.append(lanczos_resize(out_4k[0], tg_h, tg_w))
+            del out_4k
 
         tmp_file = out_file.with_suffix(".pt.tmp")
         torch.save(
