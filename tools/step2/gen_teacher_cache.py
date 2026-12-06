@@ -21,6 +21,8 @@ import os
 import time
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -68,6 +70,58 @@ def patch_preblock_temporal(net) -> None:
     pre.features = features_with_history
 
 
+def _run_net_streaming(net, padded_in: torch.Tensor, controls) -> torch.Tensor:
+    """Execute NRNet layer-by-layer while freeing dead intermediate tensors immediately.
+
+    NRNet.run() retains every layer output in `outputs` until the end of the forward pass,
+    which peaks at ~20+ GiB at 4K (3840x2400). Evicting outputs after their last consumer
+    cuts peak VRAM to ~6-8 GiB (fits comfortably on 24 GB L4 and 16 GB T4).
+    """
+    if controls is not None:
+        net.layers[0].controls = controls
+    n_layers = len(net.plan)
+    skip_src = net.skip_source
+    last_use = [i + 1 for i in range(n_layers)]
+    last_use[-1] = n_layers - 1
+    for i, s in enumerate(skip_src):
+        if s is not None and i > last_use[s]:
+            last_use[s] = i
+
+    outputs: dict[int, object] = {}
+    for i, (spec, layer) in enumerate(zip(net.plan, net.layers)):
+        skip = skip_src[i]
+        skip_val = None if skip is None else outputs[skip]
+        prev = outputs[i - 1] if i > 0 else None
+        if spec.kind == "PreBlock":
+            out = layer(padded_in)
+        elif spec.kind == "PostBlock":
+            p = prev[0] if isinstance(prev, tuple) else prev
+            s = skip_val[1] if isinstance(skip_val, tuple) else skip_val
+            out = layer(p, s, padded_in)
+        elif spec.kind == "SplitFfwdProj":
+            out = layer(prev)
+        else:
+            p = prev[0] if isinstance(prev, tuple) else prev
+            if spec.kind == "DecInputUpsample" and isinstance(skip_val, tuple):
+                skip_val = skip_val[0]
+            if isinstance(skip_val, tuple):
+                try:
+                    out = layer(p, skip_val)
+                except (TypeError, AttributeError):
+                    out = layer(p, skip_val[1])
+            else:
+                out = layer(p, skip_val)
+        outputs[i] = out
+        for k in list(outputs.keys()):
+            if k < i and last_use[k] <= i:
+                del outputs[k]
+
+    final = outputs[n_layers - 1]
+    if isinstance(final, tuple):
+        final = final[0]
+    return final
+
+
 @torch.no_grad()
 def run_teacher_frame(
     net,
@@ -85,12 +139,9 @@ def run_teacher_frame(
     net.layers[0]._history_padded = padded_hist
     if amp_dtype is not None and rgb_1chw.device.type == "cuda":
         with torch.amp.autocast("cuda", dtype=amp_dtype):
-            outputs = net.run(padded_in, controls=controls, capture=False)
+            out_padded = _run_net_streaming(net, padded_in, controls)
     else:
-        outputs = net.run(padded_in, controls=controls, capture=False)
-    out_padded = outputs[len(net.plan) - 1]
-    if isinstance(out_padded, tuple):
-        out_padded = out_padded[0]
+        out_padded = _run_net_streaming(net, padded_in, controls)
     return out_padded[:, :, top : top + net.height, left : left + net.width].float().clamp(0.0, 1.0)
 
 
