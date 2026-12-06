@@ -11,6 +11,7 @@ Exact architecture locked in Step 0 / M0.5 (13.26 ms GPU @ 1080p on Radeon 8060S
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
 
@@ -181,14 +182,18 @@ class StudentNRNet(nn.Module):
                 kept_specs.append(spec)
                 kept_layers.append(layer)
 
-        # Re-index kept specs cleanly
-        for new_idx, spec in enumerate(kept_specs):
-            spec.index = new_idx
-            # Rewire DecInputUpsample (block 19) skip_block=10 (already 10)
+        # Re-index kept specs cleanly (LayerSpec is a frozen dataclass)
+        reindexed_specs = []
+        for new_idx, (spec, layer) in enumerate(zip(kept_specs, kept_layers)):
+            updates = {"index": new_idx}
             if spec.kind == "DecInputUpsample":
-                spec.skip_block = 10
+                updates["skip_block"] = 10
+            new_spec = dataclasses.replace(spec, **updates)
+            reindexed_specs.append(new_spec)
+            if hasattr(layer, "spec"):
+                layer.spec = new_spec
 
-        self.plan = kept_specs
+        self.plan = reindexed_specs
         self.layers = nn.ModuleList(kept_layers)
         self.skip_source = self._build_skip_sources()
         self.grad_checkpoint = grad_checkpoint
