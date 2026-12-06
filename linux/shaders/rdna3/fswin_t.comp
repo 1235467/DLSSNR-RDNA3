@@ -337,7 +337,10 @@ float nr_fdot2mix(f16vec2 a, f16vec2 b, float acc);
 #ifndef NR_HEADS
 #define NR_HEADS 1
 #endif
-#define NR_H    (4 * NR_C)
+#ifndef NR_MLP_RATIO
+#define NR_MLP_RATIO 4
+#endif
+#define NR_H    (NR_MLP_RATIO * NR_C)
 #define NR_HD   (NR_C / NR_HEADS)       // head dim
 #define NR_WIN  64
 // Waves a workgroup, and through NR_MF the register-blocking factor. LDS is

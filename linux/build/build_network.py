@@ -59,6 +59,7 @@ def main():
     ap.add_argument('--ultra', action='store_true')
     ap.add_argument('--optimized', action='store_true')
     ap.add_argument('--experimental', action='store_true')
+    ap.add_argument('--mlp-ratio', type=int, default=4)
     ap.add_argument('--out', type=Path)
     ap.add_argument('--check', type=Path)
     a = ap.parse_args()
@@ -82,6 +83,10 @@ def main():
     (out / 'temporal').mkdir()
 
     pipelines = table['pipelines']
+    if a.mlp_ratio != 4:
+        for e in pipelines.values():
+            if e['source'] == 'fswin_t.comp':
+                e['defines'] = list(e['defines']) + [f'NR_MLP_RATIO={a.mlp_ratio}']
     consth = sorted(k for k, e in pipelines.items() if 'NR_CONSTH=1' in e['defines'])
     if consth:
         (out / 'const-heads.txt').write_text('\n'.join(consth) + '\n')

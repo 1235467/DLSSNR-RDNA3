@@ -11,11 +11,17 @@ static const Record records_small[] = {
     {"6 0 8 240 135 32640 17 30 1 128 4 128 256 1 1 5 -1 CCTinlayoutFusedSwin4H cc_tinlayout_fused_swin_4h_128_4_ds_fp8", Kind::Down, -1, false, -1, -1},
     {"7 0 16 120 67 8640 9 15 1 256 8 256 256 0 1 6 -1 CCTinlayoutFusedSwin8H cc_tinlayout_fused_swin_8h_256_8_inpview_fp8", Kind::Plain, -1, false, 0, 0},
     {"8 0 16 120 67 8640 9 15 1 256 8 256 512 1 1 7 -1 CCTinlayoutFusedSwin8H cc_tinlayout_fused_swin_8h_256_8_ds_fp8", Kind::Down, -1, false, -1, -1},
+#ifndef NR_STEP0_PRUNE
     {"9 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 8 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_inpview_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"9 1 32 60 33 2560 10 8 1 512 4 512 512 0 1 9 -1 CCSplitSwin16HFfwdProj cc_split_swin_16h_ffwd_proj_inpview_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"9 2 32 60 33 2560 5 8 4 512 4 512 512 0 1 9 -1 CCSplitSwin16HQKVAttn cc_split_swin_16h_qkv_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"9 3 32 60 33 2560 10 8 1 512 8 512 512 0 1 9 -1 CCSplitSwin16HProj cc_split_swin_16h_proj_512_fp8", Kind::Plain, -1, false, 0, 0},
+#endif
+#ifdef NR_STEP0_PRUNE
+    {"10 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 8 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_512_fp8", Kind::Plain, -1, false, 0, 0},
+#else
     {"10 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 9 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_512_fp8", Kind::Plain, -1, false, 0, 0},
+#endif
     {"10 1 32 60 33 2560 10 8 1 512 4 512 512 0 1 10 -1 CCSplitSwin16HFfwdProj cc_split_swin_16h_ffwd_proj_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"10 2 32 60 33 2560 5 8 4 512 4 512 512 1 1 10 -1 CCSplitSwin16HQKVAttn cc_split_swin_16h_qkv_512_fp8", Kind::Plain, -1, false, -1, -1},
     {"10 3 32 60 33 2560 10 8 1 512 4 512 512 0 1 10 -1 CCSplitSwin16HProjPool cc_split_swin_16h_proj_pool_512_fp8", Kind::Plain, -1, false, 0, 0},
@@ -35,6 +41,7 @@ static const Record records_small[] = {
     {"13 2 32 60 33 2560 248 1 2 1024 4 1024 1024 0 1 13 -1 CCVit1DQKV cc_vit_1d_qkv_fp8", Kind::Plain, -1, false, 0, 0},
     {"13 3 32 60 33 2560 32 8 1 1024 4 1024 1024 0 1 13 -1 CCVit1DAttention cc_vit_1d_attention_fp8", Kind::Plain, -1, false, 0, 0},
     {"13 4 32 60 33 2560 124 1 4 1024 4 1024 1024 0 1 13 -1 CCVit1DProjection cc_vit_1d_projection_fp8", Kind::Plain, -1, false, 0, 0},
+#ifndef NR_STEP0_PRUNE
     {"14 0 32 60 33 2560 496 1 1 1024 4 1024 4096 0 1 13 -1 CCVit1DFfnExpand cc_vit_1d_ffn_expand_fp8", Kind::Plain, -1, false, 0, 0},
     {"14 1 32 60 33 2560 124 1 4 1024 4 4096 1024 0 1 14 -1 CCVit1DFfnContract cc_vit_1d_ffn_contract_fp8", Kind::Plain, -1, false, 0, 0},
     {"14 2 32 60 33 2560 248 1 2 1024 4 1024 1024 0 1 14 -1 CCVit1DQKV cc_vit_1d_qkv_fp8", Kind::Plain, -1, false, 0, 0},
@@ -60,12 +67,23 @@ static const Record records_small[] = {
     {"18 2 32 60 33 2560 248 1 2 1024 4 1024 1024 0 1 18 -1 CCVit1DQKV cc_vit_1d_qkv_fp8", Kind::Plain, -1, false, 0, 0},
     {"18 3 32 60 33 2560 32 8 1 1024 4 1024 1024 0 1 18 -1 CCVit1DAttention cc_vit_1d_attention_fp8", Kind::Plain, -1, false, 0, 0},
     {"18 4 32 60 33 2560 124 1 4 1024 4 1024 1024 0 1 18 -1 CCVit1DProjection cc_vit_1d_projection_fp8", Kind::Plain, -1, false, 0, 0},
+#endif
+#ifdef NR_STEP0_PRUNE
+    {"19 0 32 60 33 2560 18 15 4 512 1 1024 512 0 2 13 10 CCDecInputUpsample cc_dec_input_upsample_1024_512_fp8", Kind::DecoderUp, 12, false, 0, 0},
+#else
     {"19 0 32 60 33 2560 18 15 4 512 1 1024 512 0 2 18 10 CCDecInputUpsample cc_dec_input_upsample_1024_512_fp8", Kind::DecoderUp, 16, false, 0, 0},
+#endif
+#ifndef NR_STEP0_PRUNE
     {"20 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 19 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"20 1 32 60 33 2560 10 8 1 512 4 512 512 0 1 20 -1 CCSplitSwin16HFfwdProj cc_split_swin_16h_ffwd_proj_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"20 2 32 60 33 2560 5 8 4 512 4 512 512 1 1 20 -1 CCSplitSwin16HQKVAttn cc_split_swin_16h_qkv_512_fp8", Kind::Plain, -1, false, -1, 0},
     {"20 3 32 60 33 2560 10 8 1 512 8 512 512 0 1 20 -1 CCSplitSwin16HProj cc_split_swin_16h_proj_512_fp8", Kind::Plain, -1, false, 0, 0},
+#endif
+#ifdef NR_STEP0_PRUNE
+    {"21 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 19 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_512_fp8", Kind::Plain, -1, false, 0, 0},
+#else
     {"21 0 32 60 33 2560 5 8 2 512 4 512 512 0 1 20 -1 CCSplitSwin16HFfwd cc_split_swin_16h_ffwd_512_fp8", Kind::Plain, -1, false, 0, 0},
+#endif
     {"21 1 32 60 33 2560 10 8 1 512 4 512 512 0 1 21 -1 CCSplitSwin16HFfwdProj cc_split_swin_16h_ffwd_proj_512_fp8", Kind::Plain, -1, false, 0, 0},
     {"21 2 32 60 33 2560 5 8 4 512 4 512 512 1 1 21 -1 CCSplitSwin16HQKVAttn cc_split_swin_16h_qkv_512_fp8", Kind::Plain, -1, false, 0, -1},
     {"21 3 32 60 33 2560 10 8 1 512 4 512 512 0 1 21 -1 CCSplitSwin16HProj cc_split_swin_16h_proj_512_outview_fp8", Kind::Plain, -1, false, 0, 0},
