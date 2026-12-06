@@ -22,8 +22,9 @@ from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from nr_io import EXP_OFFSET, EXP_SLOPE, load_nrmodel_as_weights, q8_ste
 
-# Disable Triton/torch.compile inside dlssnr-pytorch so PyTorch autograd + STE QAT work cleanly
+# Disable Triton/torch.compile inside dlssnr-pytorch so PyTorch autograd + grad_ckpt + STE QAT work cleanly
 os.environ.setdefault("DLSS5_TRITON", "0")
+torch._dynamo.config.disable = True
 os.environ.setdefault("DLSS5_COMPILE", "0")
 
 KEPT_BLOCKS = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30}
