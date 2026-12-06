@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Export a trained 43-layer Student checkpoint directly to an NRMODEL1 .bin pack.
+
+Compatible with step0-bench / M0.5 shaders (--experimental --mlp-ratio 2 + 6x C=32 NR_FIXP/NR_VOMERGE):
+  - Drops unused blocks 9, 14..18, 20
+  - Quantizes all trained E4M3 weights to exact uint8 float8_e4m3fn bytes
+  - Writes NR_MLP_RATIO=2 shapes (mlp_expand [2C,C], mlp_mid [C,64], mlp_contract [C,C] or [32,64])
+  - Encodes all 6 C=32 NR_FIXP tables into swizzled FP16 attn_pos_bias.bin
+    (bias = (P - 1.30078125) / 0.044921875) and writes merged W_vo into qkv[64:96]
+
+Usage:
+    PYTHONPATH=/path/to/dlssnr-pytorch python3 export_nr_pack.py \
+        --base-pack /path/to/CC_SMALL_FP8_EXPERIMENTAL.bin \
+        --ckpt /path/to/runs/student43/student_final.pt \
+        --out /path/to/CC_SMALL_FP8_PRUNED43.bin
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import struct
+from pathlib import Path
+
+import torch
+
+from nr_io import (
+    encode_e4m3_bytes,
+    encode_f16_bytes,
+    read_nrmodel_entries,
+    swizzle_probs_to_bias_f16,
+)
+from student_model import FIXP_C32_BLOCKS, KEPT_BLOCKS, StudentNRNet
+
+_BLOCK_RE = re.compile(r"block(\d+)\.layer(\d+)\.layer\.([^.]+)\.bin$")
+
+
+def _dir_prefix(block: int) -> str:
+    if block == 0:
+        return "unpacked-preblock"
+    if block == 30:
+        return "unpacked-postblock"
+    return "unpacked"
+
+
+def _entry_name(block: int, layer: int, tensor_name: str) -> str:
+    return f"{_dir_prefix(block)}/block{block}.layer{layer}.layer.{tensor_name}.bin"
+
+
+def _pack_nrmodel1(entries: dict[str, bytes], out_path: Path) -> None:
+    names = sorted(entries.keys())
+    header = bytearray(b"NRMODEL1" + struct.pack("<II", len(names), 0))
+    for n in names:
+        header += struct.pack("<I", len(n.encode("utf-8"))) + n.encode("utf-8") + b"\0" * 16
+    off = (len(header) + 255) // 256 * 256
+    index = bytearray(b"NRMODEL1" + struct.pack("<II", len(names), 0))
+    offsets = []
+    for n in names:
+        b = entries[n]
+        offsets.append(off)
+        index += struct.pack("<I", len(n.encode("utf-8"))) + n.encode("utf-8") + struct.pack("<QQ", off, len(b))
+        off = (off + len(b) + 255) // 256 * 256
+    assert len(index) == len(header)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(index)
+        for o, n in zip(offsets, names):
+            f.seek(o)
+            f.write(entries[n])
+    print(f"Wrote {out_path}: {len(names)} entries, {out_path.stat().st_size / 2**20:.2f} MiB")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-pack", type=Path, required=True, help="Base CC_SMALL_FP8_EXPERIMENTAL.bin")
+    ap.add_argument("--ckpt", type=Path, required=True, help="Trained student_final.pt checkpoint")
+    ap.add_argument("--out", type=Path, required=True, help="Output pruned NRMODEL1 .bin pack")
+    args = ap.parse_args()
+
+    # 1. Start from kept-block entries in base pack (preserves untouched metadata/scalars)
+    base_entries = read_nrmodel_entries(args.base_pack)
+    out_entries: dict[str, bytes] = {}
+    for name, raw in base_entries.items():
+        m = _BLOCK_RE.search(name)
+        if m and int(m.group(1)) not in KEPT_BLOCKS:
+            continue
+        out_entries[name] = raw
+
+    # 2. Load trained Student checkpoint
+    model = StudentNRNet(args.base_pack, crop_w=512, crop_h=512, grad_checkpoint=False)
+    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+
+    # 3. Overwrite trained tensors in NRMODEL1 format
+    for spec, layer in zip(model.plan, model.layers):
+        b, l = spec.block, spec.layer
+
+        # Swin-family layers (PreBlock, PostBlock, SwinPlain/Down/Up)
+        if hasattr(layer, "params"):
+            p = layer.params
+            out_entries[_entry_name(b, l, "mlp_expand")] = encode_e4m3_bytes(p.expand)
+            out_entries[_entry_name(b, l, "mlp_contract")] = encode_e4m3_bytes(p.contract)
+            if p.mid is not None:
+                out_entries[_entry_name(b, l, "mlp_mid")] = encode_e4m3_bytes(p.mid)
+
+            if b in FIXP_C32_BLOCKS:
+                # NR_VOMERGE: write merged W_vo [32, 32] into V rows (64..96) of qkv.bin
+                qkv_full = p.qkv.detach().clone()
+                qkv_full[64:96, :] = p.w_vo.detach()
+                out_entries[_entry_name(b, l, "qkv")] = encode_e4m3_bytes(qkv_full)
+                # NR_FIXP: encode P [64, 64] into swizzled FP16 attn_pos_bias.bin
+                out_entries[_entry_name(b, l, "attn_pos_bias")] = swizzle_probs_to_bias_f16(p.fixp_prob)
+            else:
+                out_entries[_entry_name(b, l, "qkv")] = encode_e4m3_bytes(p.qkv)
+                out_entries[_entry_name(b, l, "attn_out_proj")] = encode_e4m3_bytes(p.out_proj)
+
+            # Residual scales (preserve 8-entry zero prefix if present in base)
+            rs_key = _entry_name(b, l, "residual_scale")
+            if rs_key in out_entries:
+                rs_orig = torch.frombuffer(bytearray(out_entries[rs_key]), dtype=torch.float16).clone()
+                start = 8 if (rs_orig.numel() >= 8 and bool((rs_orig[:8] == 0).all())) else 0
+                rs_orig[start : start + p.channels] = p.mlp_scale.detach().cpu().to(torch.float16)
+                out_entries[rs_key] = rs_orig.numpy().tobytes()
+            ars_key = _entry_name(b, l, "attn_residual_scale")
+            if ars_key in out_entries:
+                ars_orig = torch.frombuffer(bytearray(out_entries[ars_key]), dtype=torch.float16).clone()
+                ars_orig[: p.channels] = p.attn_scale.detach().cpu().to(torch.float16)
+                out_entries[ars_key] = ars_orig.numpy().tobytes()
+
+        # Resample projection on SwinDown / SwinUp
+        if hasattr(layer, "resample") and layer.resample is not None:
+            out_entries[_entry_name(b, l, "resample")] = encode_e4m3_bytes(layer.resample)
+
+        # PostBlock gains & RGB projection
+        if spec.kind == "PostBlock":
+            out_entries[_entry_name(b, l, "main_gain")] = encode_f16_bytes(layer.main_gain.reshape(-1))
+            out_entries[_entry_name(b, l, "skip_gain")] = encode_f16_bytes(layer.skip_gain.reshape(-1))
+            op_key = _entry_name(b, l, "out_project")
+            op_orig = torch.frombuffer(bytearray(out_entries[op_key]), dtype=torch.float16).clone().reshape(16, 32)
+            op_orig[:3, :] = layer.project.detach().cpu().to(torch.float16)
+            out_entries[op_key] = op_orig.numpy().tobytes()
+
+        # SplitSwin & ViT & Decoder linear weights
+        if hasattr(layer, "matmul") and hasattr(layer.matmul, "weight"):
+            out_entries[_entry_name(b, l, "weight")] = encode_e4m3_bytes(layer.matmul.weight)
+        elif hasattr(layer, "weight") and isinstance(layer.weight, torch.nn.Parameter):
+            # SplitSwin projections store transposed weight [K, N] -> transpose back to [N, K]
+            out_entries[_entry_name(b, l, "weight")] = encode_e4m3_bytes(layer.weight.t())
+        if hasattr(layer, "gain") and isinstance(layer.gain, torch.nn.Parameter):
+            gkey = _entry_name(b, l, "skip_weight")
+            if gkey in out_entries:
+                out_entries[gkey] = encode_f16_bytes(layer.gain.reshape(-1))
+        if spec.kind == "SplitAttn":
+            out_entries[_entry_name(b, l, "qkv")] = encode_e4m3_bytes(layer.qkv.t())
+        if spec.kind == "VitQKV":
+            w = layer.matmul.weight.detach()
+            c = w.shape[1]
+            out_entries[_entry_name(b, l, "q")] = encode_e4m3_bytes(w[0:c])
+            out_entries[_entry_name(b, l, "k")] = encode_e4m3_bytes(w[c : 2 * c])
+            out_entries[_entry_name(b, l, "v")] = encode_e4m3_bytes(w[2 * c : 3 * c])
+
+    _pack_nrmodel1(out_entries, args.out)
+
+
+if __name__ == "__main__":
+    main()

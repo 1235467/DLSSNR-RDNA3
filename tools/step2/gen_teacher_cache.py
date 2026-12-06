@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Offline 4K CC_SILVER_AARDWOLD teacher cache generator (with temporal history recursion).
+
+Reads raw 8-frame bursts captured by Step 1 (nr_burst_capture.hpp), runs 4K CC_SILVER_AARDWOLD
+autoregressively with warped previous-frame history in PreBlock channels 7..9, then Lanczos-downsamples:
+  - 4K teacher output -> target resolution (e.g. 2560x1600 / 2560x1440 via --target-scale 0.666667)
+  - 4K game input     -> student input resolution (e.g. 1920x1200 / 1920x1080 via --input-scale 0.5)
+  - 4K motion vectors -> student MV resolution (nearest sampled, scaled by --input-scale)
+
+Usage (on rented cloud GPU, e.g. L40S or RTX PRO 6000):
+    PYTHONPATH=/path/to/dlssnr-pytorch python3 gen_teacher_cache.py \
+        --teacher-pack /path/to/CC_SILVER_AARDWOLD.bin \
+        --bursts-dir /path/to/nr_bursts \
+        --out-dir /path/to/teacher_cache \
+        --input-scale 0.5 --target-scale 0.6666667
+"""
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+
+from nr_io import load_burst, load_nrmodel_as_weights, warp_history
+
+
+def lanczos_resize(rgb_chw: torch.Tensor, out_h: int, out_w: int) -> torch.Tensor:
+    """High-quality Lanczos resize on [3, H, W] float32 in [0, 1] -> [3, out_h, out_w] float16."""
+    if rgb_chw.shape[1] == out_h and rgb_chw.shape[2] == out_w:
+        return rgb_chw.to(torch.float16)
+    hwc = rgb_chw.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy()
+    chans = []
+    for c in range(3):
+        im = Image.fromarray(hwc[..., c], mode="F").resize((out_w, out_h), Image.Resampling.LANCZOS)
+        chans.append(np.asarray(im, dtype=np.float32))
+    out = np.clip(np.stack(chans, axis=0), 0.0, 1.0)
+    return torch.from_numpy(out).to(torch.float16)
+
+
+def patch_preblock_temporal(net) -> None:
+    """Enable temporal history injection into PreBlock channels 7..9 (matching temporal_history.glsl)."""
+    from dlssnr.layers.pre_post import CONSTANT_FEATURE, _centred_colour
+
+    pre = net.layers[0]
+    pre._history_padded = None
+
+    def features_with_history(image: torch.Tensor) -> torch.Tensor:
+        _, _, h, w = image.shape
+        colour = _centred_colour(image)
+        hist = _centred_colour(pre._history_padded) if pre._history_padded is not None else colour
+        constants = torch.tensor([CONSTANT_FEATURE], device=image.device)
+        conditioning = torch.tensor(pre.controls.conditioning(), device=image.device).to(torch.float16).float()
+
+        def spread(values: torch.Tensor) -> torch.Tensor:
+            return values.view(1, -1, 1, 1).expand(1, -1, h, w)
+
+        return torch.cat(
+            [pre.noise(h, w, image.device), spread(constants), colour, hist,
+             spread(conditioning), spread(torch.zeros(1, device=image.device))],
+            dim=1,
+        )
+
+    pre.features = features_with_history
+
+
+@torch.no_grad()
+def run_teacher_frame(net, rgb_1chw: torch.Tensor, hist_1chw: torch.Tensor | None, controls, seed: int) -> torch.Tensor:
+    """Run one frame through NRNet (float32 [1, 3, H, W] in [0, 1]) -> [1, 3, H, W] float32."""
+    left, right, top, bottom = net.padding
+    padded_in = F.pad(rgb_1chw, (left, right, top, bottom), mode="replicate")
+    padded_hist = F.pad(hist_1chw, (left, right, top, bottom), mode="replicate") if hist_1chw is not None else None
+    controls.seed = seed
+    net.layers[0]._history_padded = padded_hist
+    outputs = net.run(padded_in, controls=controls, capture=False)
+    out_padded = outputs[len(net.plan) - 1]
+    if isinstance(out_padded, tuple):
+        out_padded = out_padded[0]
+    return out_padded[:, :, top : top + net.height, left : left + net.width].clamp(0.0, 1.0)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--teacher-pack", type=Path, required=True, help="Path to CC_SILVER_AARDWOLD.bin")
+    ap.add_argument("--bursts-dir", type=Path, required=True, help="Directory containing burst_XXXX folders")
+    ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for .pt teacher cache files")
+    ap.add_argument("--input-scale", type=float, default=0.5, help="Student input scale vs captured frame (0.5: 4K->1080p/1200p)")
+    ap.add_argument("--target-scale", type=float, default=2.0 / 3.0, help="Target scale vs captured frame (2/3: 4K->1440p/1600p)")
+    ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--overwrite", action="store_true")
+    args = ap.parse_args()
+
+    from dlssnr.io import Controls
+    from dlssnr.model import NRNet
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    burst_dirs = sorted(p for p in args.bursts_dir.iterdir() if p.is_dir() and (p / "meta.json").is_file())
+    if not burst_dirs:
+        raise SystemExit(f"No burst_XXXX directories found under {args.bursts_dir}")
+
+    print(f"Loading 4K teacher weights from {args.teacher_pack} ...")
+    weights = load_nrmodel_as_weights(args.teacher_pack, network="ht")
+    device = torch.device(args.device)
+    net_cache: dict[tuple[int, int], NRNet] = {}
+    controls = Controls()
+
+    t0 = time.time()
+    for idx, bdir in enumerate(burst_dirs, 1):
+        out_file = args.out_dir / f"{bdir.name}.pt"
+        if out_file.exists() and not args.overwrite:
+            print(f"[{idx}/{len(burst_dirs)}] skip existing {out_file.name}")
+            continue
+
+        burst = load_burst(bdir)
+        color = burst["color"]  # [T, 3, H, W]
+        mv_px = burst["mv_px"]  # [T, 2, H, W]
+        resets = burst["reset"]
+        T, _, H, W = color.shape
+
+        if (W, H) not in net_cache:
+            print(f"Building CC_SILVER_AARDWOLD teacher for {W}x{H} on {device} ...")
+            net = NRNet(weights, W, H, network="ht").to(device).eval()
+            patch_preblock_temporal(net)
+            net_cache[(W, H)] = net
+        net = net_cache[(W, H)]
+
+        in_h, in_w = int(round(H * args.input_scale)), int(round(W * args.input_scale))
+        tg_h, tg_w = int(round(H * args.target_scale)), int(round(W * args.target_scale))
+        # Ensure student input dims are even
+        in_h, in_w = (in_h // 2) * 2, (in_w // 2) * 2
+
+        in_frames, tg_frames, mv_frames = [], [], []
+        prev_out_4k = None
+
+        for t in range(T):
+            cur_4k = color[t : t + 1].to(device)
+            mv_4k = mv_px[t : t + 1].to(device)
+            if prev_out_4k is None or resets[t]:
+                hist_4k = None
+            else:
+                hist_4k = warp_history(prev_out_4k, mv_4k)
+
+            # Frame-varying seed matching temporal mode
+            out_4k = run_teacher_frame(net, cur_4k, hist_4k, controls, seed=t)
+            prev_out_4k = out_4k
+
+            in_frames.append(lanczos_resize(cur_4k[0], in_h, in_w))
+            tg_frames.append(lanczos_resize(out_4k[0], tg_h, tg_w))
+
+            # Nearest-sampled MV for student input resolution (matching motion_point=true)
+            mv_small = F.interpolate(mv_4k, size=(in_h, in_w), mode="nearest")[0]
+            mv_small[0] *= float(in_w) / float(W)
+            mv_small[1] *= float(in_h) / float(H)
+            mv_frames.append(mv_small.cpu().to(torch.float16))
+
+        torch.save(
+            {
+                "input": torch.stack(in_frames, dim=0),   # [T, 3, in_h, in_w] fp16
+                "target": torch.stack(tg_frames, dim=0),  # [T, 3, tg_h, tg_w] fp16
+                "mv_px": torch.stack(mv_frames, dim=0),   # [T, 2, in_h, in_w] fp16
+                "reset": resets,
+                "src_hw": (H, W),
+            },
+            out_file,
+        )
+        dt = time.time() - t0
+        print(f"[{idx}/{len(burst_dirs)}] {out_file.name}: {T}x ({in_w}x{in_h} -> {tg_w}x{tg_h}) | elapsed {dt:.1f}s")
+
+
+if __name__ == "__main__":
+    main()
