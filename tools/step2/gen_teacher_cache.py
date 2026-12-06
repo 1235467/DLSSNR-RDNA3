@@ -17,6 +17,7 @@ Usage (on rented cloud GPU, e.g. L40S or RTX PRO 6000):
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -68,27 +69,39 @@ def patch_preblock_temporal(net) -> None:
 
 
 @torch.no_grad()
-def run_teacher_frame(net, rgb_1chw: torch.Tensor, hist_1chw: torch.Tensor | None, controls, seed: int) -> torch.Tensor:
+def run_teacher_frame(
+    net,
+    rgb_1chw: torch.Tensor,
+    hist_1chw: torch.Tensor | None,
+    controls,
+    seed: int,
+    amp_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
     """Run one frame through NRNet (float32 [1, 3, H, W] in [0, 1]) -> [1, 3, H, W] float32."""
     left, right, top, bottom = net.padding
     padded_in = F.pad(rgb_1chw, (left, right, top, bottom), mode="replicate")
     padded_hist = F.pad(hist_1chw, (left, right, top, bottom), mode="replicate") if hist_1chw is not None else None
     controls.seed = seed
     net.layers[0]._history_padded = padded_hist
-    outputs = net.run(padded_in, controls=controls, capture=False)
+    if amp_dtype is not None and rgb_1chw.device.type == "cuda":
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            outputs = net.run(padded_in, controls=controls, capture=False)
+    else:
+        outputs = net.run(padded_in, controls=controls, capture=False)
     out_padded = outputs[len(net.plan) - 1]
     if isinstance(out_padded, tuple):
         out_padded = out_padded[0]
-    return out_padded[:, :, top : top + net.height, left : left + net.width].clamp(0.0, 1.0)
+    return out_padded[:, :, top : top + net.height, left : left + net.width].float().clamp(0.0, 1.0)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher-pack", type=Path, required=True, help="Path to CC_SILVER_AARDWOLD.bin")
-    ap.add_argument("--bursts-dir", type=Path, required=True, help="Directory containing burst_XXXX folders")
+    ap.add_argument("--bursts-dir", type=Path, required=True, help="Directory containing burst_XXXX folders (flat or nested)")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for .pt teacher cache files")
     ap.add_argument("--input-scale", type=float, default=0.5, help="Student input scale vs captured frame (0.5: 4K->1080p/1200p)")
     ap.add_argument("--target-scale", type=float, default=2.0 / 3.0, help="Target scale vs captured frame (2/3: 4K->1440p/1600p)")
+    ap.add_argument("--amp-dtype", choices=["none", "bf16", "fp16"], default="none", help="Optional CUDA autocast dtype for 4K teacher")
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
@@ -101,11 +114,18 @@ def main():
     if not burst_dirs:
         raise SystemExit(f"No burst_XXXX directories found under {args.bursts_dir}")
 
+    amp_map = {"none": None, "bf16": torch.bfloat16, "fp16": torch.float16}
+    amp_dtype = amp_map[args.amp_dtype]
+    if amp_dtype == torch.bfloat16 and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        print("Warning: bf16 not supported on this GPU; falling back to fp16")
+        amp_dtype = torch.float16
+
     print(f"Found {len(burst_dirs)} bursts under {args.bursts_dir}")
-    print(f"Loading 4K teacher weights from {args.teacher_pack} ...")
+    print(f"Loading 4K teacher weights from {args.teacher_pack} (amp={args.amp_dtype}) ...")
     weights = load_nrmodel_as_weights(args.teacher_pack, network="ht")
     device = torch.device(args.device)
-    net_cache: dict[tuple[int, int], NRNet] = {}
+    active_hw: tuple[int, int] | None = None
+    net = None
     controls = Controls()
 
     t0 = time.time()
@@ -123,12 +143,15 @@ def main():
         resets = burst["reset"]
         T, _, H, W = color.shape
 
-        if (W, H) not in net_cache:
+        if active_hw != (W, H):
+            if net is not None:
+                del net
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
             print(f"Building CC_SILVER_AARDWOLD teacher for {W}x{H} on {device} ...")
             net = NRNet(weights, W, H, network="ht").to(device).eval()
             patch_preblock_temporal(net)
-            net_cache[(W, H)] = net
-        net = net_cache[(W, H)]
+            active_hw = (W, H)
 
         in_h, in_w = int(round(H * args.input_scale)), int(round(W * args.input_scale))
         tg_h, tg_w = int(round(H * args.target_scale)), int(round(W * args.target_scale))
@@ -147,7 +170,7 @@ def main():
                 hist_4k = warp_history(prev_out_4k, mv_4k)
 
             # Frame-varying seed matching temporal mode
-            out_4k = run_teacher_frame(net, cur_4k, hist_4k, controls, seed=t)
+            out_4k = run_teacher_frame(net, cur_4k, hist_4k, controls, seed=t, amp_dtype=amp_dtype)
             prev_out_4k = out_4k
 
             in_frames.append(lanczos_resize(cur_4k[0], in_h, in_w))
@@ -159,6 +182,7 @@ def main():
             mv_small[1] *= float(in_h) / float(H)
             mv_frames.append(mv_small.cpu().to(torch.float16))
 
+        tmp_file = out_file.with_suffix(".pt.tmp")
         torch.save(
             {
                 "input": torch.stack(in_frames, dim=0),   # [T, 3, in_h, in_w] fp16
@@ -167,8 +191,9 @@ def main():
                 "reset": resets,
                 "src_hw": (H, W),
             },
-            out_file,
+            tmp_file,
         )
+        os.replace(tmp_file, out_file)
         dt = time.time() - t0
         print(f"[{idx}/{len(burst_dirs)}] {out_file.name}: {T}x ({in_w}x{in_h} -> {tg_w}x{tg_h}) | elapsed {dt:.1f}s")
 

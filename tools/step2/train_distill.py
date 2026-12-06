@@ -18,7 +18,10 @@ Usage (on rented L40S / RTX PRO 6000):
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import contextlib
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -83,6 +86,67 @@ def match_to_target(pred_in: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
     return F.interpolate(pred_in, size=tgt.shape[-2:], mode="bicubic", align_corners=False).clamp(0.0, 1.0)
 
 
+class BurstPool:
+    """Teacher cache loader with optional bounded LRU RAM cache (for low-RAM Colab/cloud instances)."""
+
+    def __init__(self, paths: list[Path], max_ram: int = 0):
+        self.paths = list(paths)
+        self.max_ram = max(0, int(max_ram))
+        self._cache: OrderedDict[int, dict] = OrderedDict()
+        if self.max_ram == 0:
+            for idx, p in enumerate(self.paths):
+                self._cache[idx] = torch.load(p, map_location="cpu", weights_only=False)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def get(self, idx: int) -> dict:
+        if idx in self._cache:
+            if self.max_ram > 0:
+                self._cache.move_to_end(idx)
+            return self._cache[idx]
+        data = torch.load(self.paths[idx], map_location="cpu", weights_only=False)
+        self._cache[idx] = data
+        if self.max_ram > 0:
+            while len(self._cache) > self.max_ram:
+                self._cache.popitem(last=False)
+        return data
+
+    def sample(self) -> dict:
+        return self.get(random.randrange(len(self.paths)))
+
+
+def atomic_torch_save(obj: dict, path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+@torch.no_grad()
+def eval_val_psnr(model: StudentNRNet, val_pool: BurstPool, crop: int, device: torch.device, amp_dtype: torch.dtype | None) -> float:
+    model.eval()
+    psnrs = []
+    for idx in range(len(val_pool)):
+        b = val_pool.get(idx)
+        T, _, in_h, in_w = b["input"].shape
+        y = ((max(0, in_h - crop) // 2) // 8) * 8
+        x = ((max(0, in_w - crop) // 2) // 8) * 8
+        prev_pred = None
+        for t in range(min(T, 4)):
+            inp, mv, tgt = slice_pair(b, t, y, x, crop, device)
+            hist = None if (prev_pred is None or b["reset"][t]) else warp_history(prev_pred, mv)
+            if amp_dtype is not None and device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    pred_in = model(inp, history=hist, seed=t)
+            else:
+                pred_in = model(inp, history=hist, seed=t)
+            pred_tg = match_to_target(pred_in.float(), tgt)
+            if t == min(T, 4) - 1:
+                psnrs.append(psnr_db(pred_tg, tgt))
+            prev_pred = pred_in.float()
+    return sum(psnrs) / max(1, len(psnrs))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--init-pack", type=Path, required=True, help="CC_SMALL_FP8_EXPERIMENTAL.bin")
@@ -94,6 +158,10 @@ def main():
     ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=2000)
+    ap.add_argument("--save-latest-every", type=int, default=500, help="Overwrite latest.pt every N steps for fast disconnect recovery")
+    ap.add_argument("--resume", type=str, default="", help="Checkpoint path to resume from, or 'auto' for out_dir/latest.pt")
+    ap.add_argument("--max-ram-bursts", type=int, default=0, help="Max bursts cached in CPU RAM (0 = preload all; e.g. 16 for 12GB Colab)")
+    ap.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto", help="Mixed precision dtype (auto: bf16 if supported else fp16)")
     ap.add_argument("--use-lpips", action="store_true", help="Enable LPIPS perceptual loss (requires pip install lpips)")
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
@@ -102,14 +170,30 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
 
+    if args.amp_dtype == "fp32" or device.type != "cuda":
+        amp_dtype = None
+    elif args.amp_dtype == "bf16":
+        amp_dtype = torch.bfloat16
+    elif args.amp_dtype == "fp16":
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    use_scaler = (amp_dtype == torch.float16) and (device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
     cache_files = sorted(args.cache_dir.glob("*.pt"))
     if not cache_files:
         raise SystemExit(f"No .pt teacher cache files in {args.cache_dir}")
-    print(f"Found {len(cache_files)} teacher bursts. Preloading metadata...")
-    # Keep a small LRU or preload all bursts in RAM if host RAM allows (~5-15 GB for 200 bursts)
-    bursts = [torch.load(p, map_location="cpu", weights_only=False) for p in cache_files]
-    val_bursts = bursts[-max(1, len(bursts) // 10) :]
-    train_bursts = bursts[: -len(val_bursts)] or bursts
+    # Stratified 10% validation split across sorted filenames (so multi-game caches are evenly represented)
+    val_files = [p for i, p in enumerate(cache_files) if len(cache_files) >= 10 and (i % 10 == 9)] or cache_files[-1:]
+    val_set = set(val_files)
+    train_files = [p for p in cache_files if p not in val_set] or cache_files
+    print(
+        f"Found {len(cache_files)} teacher bursts ({len(train_files)} train, {len(val_files)} val). "
+        f"RAM cache={'all' if args.max_ram_bursts == 0 else args.max_ram_bursts}, amp={amp_dtype}"
+    )
+    train_pool = BurstPool(train_files, max_ram=args.max_ram_bursts)
+    val_pool = BurstPool(val_files, max_ram=args.max_ram_bursts)
 
     model = StudentNRNet(args.init_pack, crop_w=args.crop, crop_h=args.crop, grad_checkpoint=True).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -139,10 +223,45 @@ def main():
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
 
+    start_step = 0
+    resume_path: Path | None = None
+    if args.resume == "auto":
+        cand = args.out_dir / "latest.pt"
+        if cand.is_file():
+            resume_path = cand
+    elif args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise SystemExit(f"Resume checkpoint not found: {resume_path}")
+
+    if resume_path is not None:
+        ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["state_dict"], strict=True)
+        if "optimizer" in ckpt:
+            opt.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            sched.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt and use_scaler:
+            scaler.load_state_dict(ckpt["scaler"])
+        start_step = int(ckpt.get("step", 0))
+        print(f"Resumed from {resume_path} at step {start_step}/{args.total_steps} (lr={sched.get_last_lr()[0]:.2e})")
+
+    def make_ckpt(step_num: int, stage_num: int) -> dict:
+        payload = {
+            "step": step_num,
+            "stage": stage_num,
+            "state_dict": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "scheduler": sched.state_dict(),
+        }
+        if use_scaler:
+            payload["scaler"] = scaler.state_dict()
+        return payload
+
     t0 = time.time()
     running_loss, running_psnr = 0.0, 0.0
 
-    for step in range(1, args.total_steps + 1):
+    for step in range(start_step + 1, args.total_steps + 1):
         stage = 1 if step <= stage1_end else (2 if step <= stage2_end else 3)
         model.qat = (stage == 3)
         model.train()
@@ -152,16 +271,20 @@ def main():
         step_psnr = 0.0
 
         for _ in range(args.grad_accum):
-            b = random.choice(train_bursts)
+            b = train_pool.sample()
             T, _, in_h, in_w = b["input"].shape
             y, x = sample_crop_coords(in_h, in_w, args.crop)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            amp_ctx = (
+                torch.amp.autocast("cuda", dtype=amp_dtype)
+                if (amp_dtype is not None and device.type == "cuda")
+                else contextlib.nullcontext()
+            )
+            with amp_ctx:
                 if stage == 1:
                     t = random.randint(0, T - 1)
                     inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
                     if t > 0 and not b["reset"][t] and random.random() > 0.1:
-                        # Teacher-forced history (downsampled teacher prev output -> student res)
                         _, _, prev_tgt = slice_pair(b, t - 1, y, x, args.crop, device)
                         prev_in_res = F.interpolate(prev_tgt, size=(args.crop, args.crop), mode="area")
                         hist = warp_history(prev_in_res, mv)
@@ -174,7 +297,6 @@ def main():
                         loss = loss + 0.05 * lpips_fn(pred_tg * 2 - 1, tgt * 2 - 1).mean()
                     cur_psnr = psnr_db(pred_tg, tgt)
                 else:
-                    # Stage 2 & 3: 4-frame autoregressive temporal BPTT
                     k = min(args.bptt_frames, T)
                     t_start = random.randint(0, T - k)
                     prev_pred = None
@@ -183,11 +305,7 @@ def main():
                     for dt in range(k):
                         t = t_start + dt
                         inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
-                        # Mild MV jitter for occlusion robustness
-                        if random.random() < 0.2:
-                            mv_use = mv + torch.randn_like(mv) * 0.25
-                        else:
-                            mv_use = mv
+                        mv_use = mv + torch.randn_like(mv) * 0.25 if random.random() < 0.2 else mv
                         do_reset = b["reset"][t] or (dt > 0 and random.random() < 0.05)
                         hist = None if (prev_pred is None or do_reset) else warp_history(prev_pred, mv_use)
                         pred_in = model(inp, history=hist, seed=t)
@@ -209,19 +327,21 @@ def main():
                         prev_tgt_in = tgt_in_res
                     cur_psnr = psnr_db(pred_tg, tgt)
 
-            (loss / args.grad_accum).backward()
+            scaler.scale(loss / args.grad_accum).backward()
             step_loss += loss.item() / args.grad_accum
             step_psnr += cur_psnr / args.grad_accum
 
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         sched.step()
 
         running_loss += step_loss
         running_psnr += step_psnr
 
-        if step % 50 == 0 or step == 1:
-            n_log = 1 if step == 1 else 50
+        if step % 50 == 0 or step == start_step + 1:
+            n_log = 1 if step == start_step + 1 else 50
             dt = time.time() - t0
             print(
                 f"step {step:6d}/{args.total_steps} [S{stage}{' QAT' if model.qat else ''}] "
@@ -230,13 +350,19 @@ def main():
             )
             running_loss, running_psnr = 0.0, 0.0
 
+        if args.save_latest_every > 0 and (step % args.save_latest_every == 0):
+            atomic_torch_save(make_ckpt(step, stage), args.out_dir / "latest.pt")
+
         if step % args.save_every == 0 or step == args.total_steps:
+            val_psnr = eval_val_psnr(model, val_pool, args.crop, device, amp_dtype)
+            ckpt_payload = make_ckpt(step, stage)
             ckpt_path = args.out_dir / f"student_step{step:06d}.pt"
-            torch.save({"step": step, "stage": stage, "state_dict": model.state_dict()}, ckpt_path)
-            print(f"Saved checkpoint: {ckpt_path}")
+            atomic_torch_save(ckpt_payload, ckpt_path)
+            atomic_torch_save(ckpt_payload, args.out_dir / "latest.pt")
+            print(f"Saved checkpoint: {ckpt_path} | val_psnr={val_psnr:.2f} dB")
 
     final_path = args.out_dir / "student_final.pt"
-    torch.save({"step": args.total_steps, "stage": 3, "state_dict": model.state_dict()}, final_path)
+    atomic_torch_save(make_ckpt(args.total_steps, 3), final_path)
     print(f"Training complete! Final checkpoint: {final_path}")
 
 
