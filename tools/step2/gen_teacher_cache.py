@@ -44,6 +44,55 @@ def lanczos_resize(rgb_chw: torch.Tensor, out_h: int, out_w: int) -> torch.Tenso
     return torch.from_numpy(out).to(torch.float16)
 
 
+def patch_swin_chunked(chunks: int = 4) -> None:
+    """Chunk 4K full-res swin_core calls along H (exact 8px window stripes) to cut peak VRAM ~4x.
+
+    At 3840x2400, full-res PreBlock/PostBlock Swin runs 144k windows in one batch (~20+ GiB).
+    Splitting along H into 8px-aligned stripes (with an 8px halo when shift_y != 0) is
+    mathematically exact and keeps peak VRAM under ~7 GiB on 24 GB L4 / 16 GB T4.
+    """
+    import dlssnr.layers.pre_post as pre_post_mod
+    import dlssnr.layers.swin as swin_mod
+
+    orig_swin_core = swin_mod.swin_core
+    if getattr(orig_swin_core, "_nr_chunked", False):
+        return
+
+    def chunked_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int, accumulator: bool = False):
+        h, w = x.shape[-2], x.shape[-1]
+        if chunks <= 1 or h * w <= 2_500_000 or (h % 8) != 0:
+            return orig_swin_core(params, x, shift_x, shift_y, accumulator=accumulator)
+
+        halo = 8 if shift_y != 0 else 0
+        rows_per = max(8, ((h // chunks) // 8) * 8)
+        wide_parts: list[torch.Tensor] = []
+        acc_parts: list[torch.Tensor] = []
+
+        y0 = 0
+        while y0 < h:
+            y1 = h if (h - y0) <= rows_per + 8 else (y0 + rows_per)
+            sy0 = max(0, y0 - halo)
+            sy1 = min(h, y1 + halo)
+            ct = y0 - sy0
+            cb = ct + (y1 - y0)
+            res = orig_swin_core(params, x[:, :, sy0:sy1, :].contiguous(), shift_x, shift_y, accumulator=accumulator)
+            if isinstance(res, tuple):
+                wide_parts.append(res[0][:, :, ct:cb, :])
+                acc_parts.append(res[1][:, :, ct:cb, :])
+            else:
+                wide_parts.append(res[:, :, ct:cb, :])
+            del res
+            y0 = y1
+
+        if acc_parts:
+            return torch.cat(wide_parts, dim=2), torch.cat(acc_parts, dim=2)
+        return torch.cat(wide_parts, dim=2)
+
+    chunked_swin_core._nr_chunked = True
+    swin_mod.swin_core = chunked_swin_core
+    pre_post_mod.swin_core = chunked_swin_core
+
+
 def patch_preblock_temporal(net) -> None:
     """Enable temporal history injection into PreBlock channels 7..9 (matching temporal_history.glsl)."""
     from dlssnr.layers.pre_post import CONSTANT_FEATURE, _centred_colour
@@ -189,6 +238,7 @@ def main():
 
     print(f"Found {len(burst_dirs)} bursts under {args.bursts_dir}")
     print(f"Loading 4K teacher weights from {args.teacher_pack} (amp={args.amp_dtype}) ...")
+    patch_swin_chunked(chunks=4)
     weights = load_nrmodel_as_weights(args.teacher_pack, network="ht")
     device = torch.device(args.device)
     active_hw: tuple[int, int] | None = None
