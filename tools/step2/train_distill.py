@@ -34,17 +34,19 @@ from student_model import StudentNRNet
 
 
 def charbonnier_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-3) -> torch.Tensor:
-    diff = pred - target
+    diff = pred.float() - target.float()
     return torch.sqrt(diff * diff + eps * eps).mean()
 
 
 def ssim_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Fast differentiable 11x11 box-approximated SSIM loss (1 - SSIM)."""
+    """Fast differentiable 11x11 box-approximated SSIM loss (1 - SSIM) in fp32."""
+    pred = pred.float()
+    target = target.float()
     c1, c2 = 0.01 ** 2, 0.03 ** 2
     mu_x = F.avg_pool2d(pred, 11, 1, 5)
     mu_y = F.avg_pool2d(target, 11, 1, 5)
-    sigma_x = F.avg_pool2d(pred * pred, 11, 1, 5) - mu_x * mu_x
-    sigma_y = F.avg_pool2d(target * target, 11, 1, 5) - mu_y * mu_y
+    sigma_x = (F.avg_pool2d(pred * pred, 11, 1, 5) - mu_x * mu_x).clamp_min(0.0)
+    sigma_y = (F.avg_pool2d(target * target, 11, 1, 5) - mu_y * mu_y).clamp_min(0.0)
     sigma_xy = F.avg_pool2d(pred * target, 11, 1, 5) - mu_x * mu_y
     num = (2.0 * mu_x * mu_y + c1) * (2.0 * sigma_xy + c2)
     den = (mu_x * mu_x + mu_y * mu_y + c1) * (sigma_x + sigma_y + c2)
@@ -202,6 +204,14 @@ def main():
     lpips_fn = None
     if args.use_lpips:
         import lpips
+
+        # Fix classic LPIPS backward NaN: put eps INSIDE sqrt so zero ReLU activations don't produce 0 * inf = NaN
+        def _safe_normalize_tensor(in_feat: torch.Tensor, eps: float = 1e-10) -> torch.Tensor:
+            f = in_feat.float()
+            norm_factor = torch.sqrt(torch.sum(f * f, dim=1, keepdim=True) + eps)
+            return (f / norm_factor).to(in_feat.dtype)
+
+        lpips.normalize_tensor = _safe_normalize_tensor
         lpips_fn = lpips.LPIPS(net="vgg").to(device).eval()
         for p in lpips_fn.parameters():
             p.requires_grad_(False)
@@ -259,7 +269,8 @@ def main():
         return payload
 
     t0 = time.time()
-    running_loss, running_psnr = 0.0, 0.0
+    running_loss, running_psnr, running_gnorm, running_count = 0.0, 0.0, 0.0, 0
+    nan_skips = 0
 
     for step in range(start_step + 1, args.total_steps + 1):
         stage = 1 if step <= stage1_end else (2 if step <= stage2_end else 3)
@@ -269,6 +280,7 @@ def main():
 
         step_loss = 0.0
         step_psnr = 0.0
+        valid_micro = 0
 
         for _ in range(args.grad_accum):
             b = train_pool.sample()
@@ -280,75 +292,106 @@ def main():
                 if (amp_dtype is not None and device.type == "cuda")
                 else contextlib.nullcontext()
             )
-            with amp_ctx:
-                if stage == 1:
-                    t = random.randint(0, T - 1)
-                    inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
-                    if t > 0 and not b["reset"][t] and random.random() > 0.1:
-                        _, _, prev_tgt = slice_pair(b, t - 1, y, x, args.crop, device)
-                        prev_in_res = F.interpolate(prev_tgt, size=(args.crop, args.crop), mode="area")
-                        hist = warp_history(prev_in_res, mv)
-                    else:
-                        hist = None
-                    pred_in = model(inp, history=hist, seed=t)
-                    pred_tg = match_to_target(pred_in, tgt)
-                    loss = charbonnier_loss(pred_tg, tgt) + 0.15 * ssim_loss(pred_tg, tgt)
-                    if lpips_fn is not None:
-                        loss = loss + 0.05 * lpips_fn(pred_tg * 2 - 1, tgt * 2 - 1).mean()
-                    cur_psnr = psnr_db(pred_tg, tgt)
+            if stage == 1:
+                t = random.randint(0, T - 1)
+                inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
+                if t > 0 and not b["reset"][t] and random.random() > 0.1:
+                    _, _, prev_tgt = slice_pair(b, t - 1, y, x, args.crop, device)
+                    prev_in_res = F.interpolate(prev_tgt, size=(args.crop, args.crop), mode="area")
+                    hist = warp_history(prev_in_res, mv)
                 else:
-                    k = min(args.bptt_frames, T)
-                    t_start = random.randint(0, T - k)
-                    prev_pred = None
-                    prev_tgt_in = None
-                    loss = torch.zeros((), device=device)
-                    for dt in range(k):
-                        t = t_start + dt
-                        inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
-                        mv_use = mv + torch.randn_like(mv) * 0.25 if random.random() < 0.2 else mv
-                        do_reset = b["reset"][t] or (dt > 0 and random.random() < 0.05)
-                        hist = None if (prev_pred is None or do_reset) else warp_history(prev_pred, mv_use)
+                    hist = None
+                with amp_ctx:
+                    pred_in = model(inp, history=hist, seed=t)
+                pred_tg = match_to_target(pred_in.float(), tgt)
+                loss = charbonnier_loss(pred_tg, tgt) + 0.15 * ssim_loss(pred_tg, tgt)
+                if lpips_fn is not None:
+                    loss = loss + 0.05 * lpips_fn(pred_tg * 2 - 1, tgt * 2 - 1).mean()
+                cur_psnr = psnr_db(pred_tg, tgt)
+            else:
+                k = min(args.bptt_frames, T)
+                t_start = random.randint(0, T - k)
+                prev_pred = None
+                prev_tgt_in = None
+                loss = torch.zeros((), device=device)
+                for dt in range(k):
+                    t = t_start + dt
+                    inp, mv, tgt = slice_pair(b, t, y, x, args.crop, device)
+                    mv_use = mv + torch.randn_like(mv) * 0.25 if random.random() < 0.2 else mv
+                    do_reset = b["reset"][t] or (dt > 0 and random.random() < 0.05)
+                    hist = None if (prev_pred is None or do_reset) else warp_history(prev_pred, mv_use)
+                    with amp_ctx:
                         pred_in = model(inp, history=hist, seed=t)
-                        pred_tg = match_to_target(pred_in, tgt)
+                    pred_in_f = pred_in.float()
+                    pred_tg = match_to_target(pred_in_f, tgt)
 
-                        l_spatial = charbonnier_loss(pred_tg, tgt) + 0.15 * ssim_loss(pred_tg, tgt)
-                        if lpips_fn is not None and dt == k - 1:
-                            l_spatial = l_spatial + 0.05 * lpips_fn(pred_tg * 2 - 1, tgt * 2 - 1).mean()
+                    l_spatial = charbonnier_loss(pred_tg, tgt) + 0.15 * ssim_loss(pred_tg, tgt)
+                    if lpips_fn is not None and dt == k - 1:
+                        l_spatial = l_spatial + 0.05 * lpips_fn(pred_tg * 2 - 1, tgt * 2 - 1).mean()
 
-                        tgt_in_res = F.interpolate(tgt, size=(args.crop, args.crop), mode="area")
-                        l_temp = torch.zeros((), device=device)
-                        if prev_pred is not None and not do_reset:
-                            w_pred = warp_history(prev_pred.detach(), mv)
-                            w_tgt = warp_history(prev_tgt_in, mv)
-                            l_temp = 0.25 * F.l1_loss(pred_in - w_pred, tgt_in_res - w_tgt)
+                    tgt_in_res = F.interpolate(tgt, size=(args.crop, args.crop), mode="area")
+                    l_temp = torch.zeros((), device=device)
+                    if prev_pred is not None and not do_reset:
+                        w_pred = warp_history(prev_pred.detach(), mv)
+                        w_tgt = warp_history(prev_tgt_in, mv)
+                        l_temp = 0.25 * F.l1_loss(pred_in_f - w_pred, tgt_in_res - w_tgt)
 
-                        loss = loss + (l_spatial + l_temp) / k
-                        prev_pred = pred_in
-                        prev_tgt_in = tgt_in_res
-                    cur_psnr = psnr_db(pred_tg, tgt)
+                    loss = loss + (l_spatial + l_temp) / k
+                    prev_pred = pred_in_f
+                    prev_tgt_in = tgt_in_res
+                cur_psnr = psnr_db(pred_tg, tgt)
+
+            if not torch.isfinite(loss):
+                nan_skips += 1
+                if nan_skips <= 10:
+                    print(f"[WARN] step {step}: non-finite loss ({loss.item()}), skipping micro-batch")
+                continue
 
             scaler.scale(loss / args.grad_accum).backward()
-            step_loss += loss.item() / args.grad_accum
-            step_psnr += cur_psnr / args.grad_accum
+            step_loss += loss.item()
+            step_psnr += cur_psnr
+            valid_micro += 1
+
+        if valid_micro == 0:
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
+
+        step_loss /= valid_micro
+        step_psnr /= valid_micro
 
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        scaler.step(opt)
-        scaler.update()
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if torch.isfinite(grad_norm):
+            scaler.step(opt)
+            scaler.update()
+            running_loss += step_loss
+            running_psnr += step_psnr
+            running_gnorm += float(grad_norm)
+            running_count += 1
+        else:
+            nan_skips += 1
+            if nan_skips <= 10:
+                bad = [
+                    n for n, p in model.named_parameters()
+                    if p.grad is not None and not torch.isfinite(p.grad).all()
+                ][:5]
+                print(f"[WARN] step {step}: non-finite grad_norm ({grad_norm}), skipping step! bad params: {bad}")
+            opt.zero_grad(set_to_none=True)
+            if use_scaler:
+                scaler.update()
         sched.step()
 
-        running_loss += step_loss
-        running_psnr += step_psnr
-
-        if step % 50 == 0 or step == start_step + 1:
-            n_log = 1 if step == start_step + 1 else 50
+        if step % 50 == 0 or step in (start_step + 1, start_step + 10):
+            n_log = max(1, running_count)
             dt = time.time() - t0
             print(
                 f"step {step:6d}/{args.total_steps} [S{stage}{' QAT' if model.qat else ''}] "
                 f"lr={sched.get_last_lr()[0]:.2e} loss={running_loss / n_log:.5f} "
-                f"psnr={running_psnr / n_log:.2f} dB ({dt:.0f}s)"
+                f"psnr={running_psnr / n_log:.2f} dB gnorm={running_gnorm / n_log:.2f} "
+                f"skips={nan_skips} ({dt:.0f}s)"
             )
-            running_loss, running_psnr = 0.0, 0.0
+            running_loss, running_psnr, running_gnorm, running_count = 0.0, 0.0, 0.0, 0
 
         if args.save_latest_every > 0 and (step % args.save_latest_every == 0):
             atomic_torch_save(make_ckpt(step, stage), args.out_dir / "latest.pt")

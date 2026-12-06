@@ -146,17 +146,21 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
         wqkv = q(params.qkv)
         qkv = torch.matmul(qy, wqkv.t()).view(-1, TOKENS, heads, 3, HEAD_DIM)
         Q, K, V = qkv[:, :, :, 0, :], qkv[:, :, :, 1, :], qkv[:, :, :, 2, :]
-        # L2-normalized Q/K with learned head_scale (matching swin.py)
-        Q = Q / torch.sqrt((Q * Q).sum(dim=-1, keepdim=True).clamp_min(NORM_FLOOR))
-        K = K / torch.sqrt((K * K).sum(dim=-1, keepdim=True).clamp_min(NORM_FLOOR))
-        Q = q(Q * params.head_scale.view(1, 1, heads, 1))
-        K = q(K)
-        V = q(V)
+        # L2-normalized Q/K and exp2 softmax in fp32 for numerical stability under bf16/fp16 autocast
+        norm_floor = max(float(NORM_FLOOR), 1e-6)
+        sum_floor = max(float(SUM_FLOOR), 1e-6)
+        Qf = Q.float()
+        Kf = K.float()
+        Qf = Qf / torch.sqrt((Qf * Qf).sum(dim=-1, keepdim=True) + norm_floor)
+        Kf = Kf / torch.sqrt((Kf * Kf).sum(dim=-1, keepdim=True) + norm_floor)
+        Qf = q(Qf * params.head_scale.float().view(1, 1, heads, 1))
+        Kf = q(Kf)
         # [Nwin, heads, 64, 64]
-        logits = torch.einsum("nqhd,nkhd->nhqk", Q, K)
+        logits = torch.einsum("nqhd,nkhd->nhqk", Qf, Kf)
         # Exponent ramp matching fswin_t.comp baked exp bias
-        prob_w = torch.exp2((logits * EXP_SLOPE + params.exp_bias.unsqueeze(0)).clamp(-16.0, 16.0))
-        prob = q(prob_w / prob_w.sum(dim=-1, keepdim=True).clamp_min(SUM_FLOOR))
+        prob_w = torch.exp2((logits * EXP_SLOPE + params.exp_bias.float().unsqueeze(0)).clamp(-16.0, 16.0))
+        prob = q(prob_w / prob_w.sum(dim=-1, keepdim=True).clamp_min(sum_floor)).to(V.dtype)
+        V = q(V)
         ctx = torch.einsum("nhqk,nkhd->nqhd", prob, V).reshape(-1, TOKENS, C)
         out_acc = y * params.attn_scale.view(1, 1, C) + torch.matmul(q(ctx), q(params.out_proj).t())
 
