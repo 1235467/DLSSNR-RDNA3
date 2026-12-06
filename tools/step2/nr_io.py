@@ -81,6 +81,21 @@ def read_nrmodel_entries(pack_path: str | Path) -> dict[str, bytes]:
     return entries
 
 
+def _deswizzle_splitswin(blob: bytes, base: int, n: int, k: int) -> bytes:
+    """Unpack NVIDIA SplitSwin 16x32 MMA B-fragment matrix to canonical [N][K] E4M3."""
+    ngrp, kgrp = n // 16, k // 32
+    arr = np.frombuffer(blob, dtype=np.uint8, count=n * k, offset=base).reshape(kgrp, ngrp, 8, 4, 2, 4, 2)
+    return np.ascontiguousarray(arr.transpose(1, 4, 2, 0, 5, 3, 6)).tobytes()
+
+
+def _deswizzle_vit_qkv(blob: bytes) -> bytes:
+    """Unpack CCVit1DQKV alternating 1024-byte Q/K/V tiles (after 128-byte header) to [3, 1024, 1024] E4M3."""
+    arr = np.frombuffer(blob, dtype=np.uint8, count=3 * 1024 * 1024, offset=128).reshape(
+        32, 32, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+    )
+    return np.ascontiguousarray(arr.transpose(2, 1, 3, 9, 4, 5, 6, 0, 10, 11, 7, 8, 12)).tobytes()
+
+
 def load_nrmodel_as_weights(pack_path: str | Path, network: str = "small"):
     """Load an NRMODEL1 .bin pack directly into dlssnr.weights.Weights."""
     from dlssnr.weights import Weights
@@ -88,10 +103,28 @@ def load_nrmodel_as_weights(pack_path: str | Path, network: str = "small"):
     entries = read_nrmodel_entries(pack_path)
     tensors: dict[str, torch.Tensor] = {}
     for name, raw in entries.items():
-        # Strip leading directory (unpacked/, unpacked-preblock/, unpacked-postblock/)
+        # Strip leading directory (unpacked/, unpacked-preblock/, unpacked-postblock/, inventory/weights/)
         base = name.rsplit("/", 1)[-1]
         if not base.endswith(".bin"):
             continue
+        if name.startswith("inventory/weights/") and base.endswith(".layer.bin"):
+            prefix = base[: -len(".layer.bin")]
+            if len(raw) == 524288:  # CCSplitSwin16HFfwd: ffwd_a (512x512) + ffwd_b (512x512)
+                tensors[f"{prefix}.ffwd_a"] = torch.frombuffer(
+                    bytearray(_deswizzle_splitswin(raw, 0, 512, 512)), dtype=torch.uint8
+                ).clone()
+                tensors[f"{prefix}.ffwd_b"] = torch.frombuffer(
+                    bytearray(_deswizzle_splitswin(raw, 262144, 512, 512)), dtype=torch.uint8
+                ).clone()
+                continue
+            if len(raw) == 3145856:  # CCVit1DQKV: 128-byte header + 3 x 1024x1024 Q/K/V
+                qkv = _deswizzle_vit_qkv(raw)
+                tensors[f"{prefix}.header"] = torch.frombuffer(bytearray(raw[:128]), dtype=torch.uint8).clone()
+                for i, part in enumerate(("q", "k", "v")):
+                    tensors[f"{prefix}.{part}"] = torch.frombuffer(
+                        bytearray(qkv[i * 1048576 : (i + 1) * 1048576]), dtype=torch.uint8
+                    ).clone()
+                continue
         stem = base[:-4].replace(".layer.", ".")
         tensors[stem] = torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone()
     return Weights(tensors, metadata={"network": network, "source": str(pack_path)})
