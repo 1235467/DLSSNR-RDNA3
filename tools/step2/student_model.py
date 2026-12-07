@@ -225,6 +225,23 @@ class StudentNRNet(nn.Module):
         from dlssnr.io import Controls
         self.controls = Controls()
 
+        # Discover EVERY module attribute across dlssnr.* that aliases dlssnr.quant.q8 or dlssnr.layers.swin.swin_core
+        # (e.g. `from ..quant import q8 as round8` in swin.py/vit.py/splitswin.py)
+        import dlssnr.layers.swin as _swin_mod
+        import dlssnr.quant as _quant_mod
+        self._orig_q8 = _quant_mod.q8
+        self._orig_swin_core = _swin_mod.swin_core
+        self._q8_targets: list[tuple[object, str]] = []
+        self._swin_targets: list[tuple[object, str]] = []
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is None or not (mod_name == "dlssnr" or mod_name.startswith("dlssnr.")):
+                continue
+            for attr_name, attr_val in list(vars(mod).items()):
+                if attr_val is self._orig_q8:
+                    self._q8_targets.append((mod, attr_name))
+                elif attr_val is self._orig_swin_core:
+                    self._swin_targets.append((mod, attr_name))
+
     def _build_skip_sources(self) -> list[int | None]:
         index = {(s.block, s.layer): s.index for s in self.plan}
         sources: list[int | None] = []
@@ -243,24 +260,17 @@ class StudentNRNet(nn.Module):
         return sources
 
     def _run_layer(self, spec, layer, prev, skip_val, image, history, seed: int):
-        # Route swin_core and q8 in EVERY loaded dlssnr.* module (many do `from ..quant import q8`)
+        # Route every swin_core and q8/round8 alias across dlssnr.* through our differentiable student ops
         qat_flag = self.qat
         new_swin_core = lambda p, x, sx, sy, accumulator=False: _student_swin_core(
             p, x, sx, sy, qat=qat_flag, accumulator=accumulator
         )
         new_q8 = q8_ste if qat_flag else (lambda t: t)
 
-        saved_swin: list[tuple[object, object]] = []
-        saved_q8: list[tuple[object, object]] = []
-        for mod_name, mod in list(sys.modules.items()):
-            if mod is None or not (mod_name == "dlssnr" or mod_name.startswith("dlssnr.")):
-                continue
-            if hasattr(mod, "swin_core"):
-                saved_swin.append((mod, getattr(mod, "swin_core")))
-                setattr(mod, "swin_core", new_swin_core)
-            if hasattr(mod, "q8"):
-                saved_q8.append((mod, getattr(mod, "q8")))
-                setattr(mod, "q8", new_q8)
+        for mod, attr in self._swin_targets:
+            setattr(mod, attr, new_swin_core)
+        for mod, attr in self._q8_targets:
+            setattr(mod, attr, new_q8)
 
         try:
             if spec.kind == "PreBlock":
@@ -290,10 +300,10 @@ class StudentNRNet(nn.Module):
                     skip_val = skip_val[0]
                 return layer(prev, skip_val)
         finally:
-            for mod, orig in saved_swin:
-                setattr(mod, "swin_core", orig)
-            for mod, orig in saved_q8:
-                setattr(mod, "q8", orig)
+            for mod, attr in self._swin_targets:
+                setattr(mod, attr, self._orig_swin_core)
+            for mod, attr in self._q8_targets:
+                setattr(mod, attr, self._orig_q8)
 
     def forward(self, image: torch.Tensor, history: torch.Tensor | None = None, seed: int = 0) -> torch.Tensor:
         """Forward pass on [1, 3, H, W] (H, W divisible by 64) -> [1, 3, H, W] in [0, 1]."""
