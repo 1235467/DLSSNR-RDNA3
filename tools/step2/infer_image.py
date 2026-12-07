@@ -78,6 +78,75 @@ def load_student_any_res(init_pack: Path, ckpt_path: Path, pw: int, ph: int, dev
 
 
 @torch.no_grad()
+def run_baseline_small_single(init_pack: Path, img_pad: torch.Tensor, device: torch.device, iters: int) -> torch.Tensor:
+    """Run unpruned 76-layer CC_SMALL_FP8 / CC_SMALL_FP8_EXPERIMENTAL with proper NR_FIXP+NR_VOMERGE support."""
+    from dlssnr.io import Controls
+    import dlssnr.layers.pre_post as pre_post_mod
+    import dlssnr.layers.swin as swin_mod
+    from dlssnr.model import NRNet
+    from dlssnr.quant import q8
+    from gen_teacher_cache import _run_net_streaming, patch_preblock_temporal
+
+    _, _, ph, pw = img_pad.shape
+    weights = load_nrmodel_as_weights(init_pack, network="small")
+    net = NRNet(weights, pw, ph, network="small").to(device).eval()
+    patch_preblock_temporal(net)
+
+    # Detect decoder C=32 NR_FIXP+NR_VOMERGE blocks (row sums of exp_bias[0] ~ 1.0 instead of ~64)
+    fixp_param_ids: set[int] = set()
+    for spec, layer in zip(net.plan, net.layers):
+        if hasattr(layer, "params") and layer.params.channels == 32 and layer.params.heads == 1:
+            row_sum = float(layer.params.exp_bias[0].float().sum(dim=-1).mean().item())
+            if 0.1 < row_sum < 2.5:
+                fixp_param_ids.add(id(layer.params))
+    if fixp_param_ids:
+        print(f"Baseline 76L: detected {len(fixp_param_ids)} NR_FIXP+NR_VOMERGE C=32 layers")
+
+    orig_swin_core = swin_mod.swin_core
+    orig_pre_post_swin = pre_post_mod.swin_core
+
+    def patched_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int, accumulator: bool = False):
+        if id(params) not in fixp_param_ids:
+            return orig_swin_core(params, x, shift_x, shift_y, accumulator=accumulator)
+        _, C, H, W = x.shape
+        tokens, grid = swin_mod._to_windows(x, shift_y, shift_x)
+        qx = q8(tokens)
+        # MLP (standard 4C hidden with GELU/SiLU matching dlssnr.layers.swin)
+        h = F.silu(torch.matmul(qx, q8(params.expand).t()))
+        mlp_out = torch.matmul(q8(h), q8(params.contract).t())
+        y = tokens * params.mlp_scale.view(1, 1, C) + mlp_out
+        # Fixed probability table + merged W_vo in qkv[64:96]
+        qy = q8(y)
+        p_mat = q8(params.exp_bias[0])
+        w_vo = q8(params.qkv[64:96])
+        ctx = torch.matmul(p_mat.unsqueeze(0), torch.matmul(qy, w_vo.t()))
+        out_acc = y * params.attn_scale.view(1, 1, C) + ctx
+        out_map = swin_mod._from_windows(out_acc, grid, H, W)
+        return (out_map, out_map) if accumulator else out_map
+
+    swin_mod.swin_core = patched_swin_core
+    pre_post_mod.swin_core = patched_swin_core
+    controls = Controls()
+    prev = None
+    out = None
+    try:
+        for t in range(iters):
+            controls.seed = t
+            net.layers[0]._history_padded = prev
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.no_grad():
+                out = _run_net_streaming(net, img_pad, controls)
+            prev = out.clamp(0.0, 1.0)
+    finally:
+        swin_mod.swin_core = orig_swin_core
+        pre_post_mod.swin_core = orig_pre_post_swin
+        net.layers[0]._history_padded = None
+    del net, weights
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return out.float().clamp(0.0, 1.0)
+
+
+@torch.no_grad()
 def run_teacher_single(teacher_pack: Path, img_pad: torch.Tensor, device: torch.device, iters: int) -> torch.Tensor:
     from dlssnr.io import Controls
     from dlssnr.model import NRNet
@@ -115,6 +184,7 @@ def main():
     ap.add_argument("--max-width", type=int, default=1920, help="Resize input if wider than this (0 = keep native)")
     ap.add_argument("--iters", type=int, default=3, help="Static temporal warm-up frames (1 = single-frame reset)")
     ap.add_argument("--fp32", action="store_true", help="Disable E4M3 quantization (default: E4M3 QAT active)")
+    ap.add_argument("--skip-baseline", action="store_true", help="Skip unpruned 76-layer Small baseline")
     ap.add_argument("--device", type=str, default="cuda")
     args = ap.parse_args()
 
@@ -126,7 +196,24 @@ def main():
     _, _, ph, pw = img_pad.shape
     print(f"Input: {args.image.name} -> {orig_w}x{orig_h} (padded {pw}x{ph}), iters={args.iters}")
 
-    # 1. Run Student 43L (E4M3)
+    stem = args.image.stem
+    save_tensor_png(img, args.out_dir / f"{stem}_input.png")
+    panels = [img]
+    labels = ["Input"]
+
+    # 1. Run unpruned 76-layer Small baseline (with NR_FIXP+NR_VOMERGE support)
+    out_base = None
+    if not args.skip_baseline:
+        tb = time.time()
+        out_base = run_baseline_small_single(args.init_pack, img_pad, device, args.iters)
+        out_base = out_base[:, :, :orig_h, :orig_w].clamp(0.0, 1.0)
+        delta_b = (out_base - img).abs().mean().item()
+        print(f"Baseline 76L done in {time.time() - tb:.2f}s | mean|delta|={delta_b:.5f}")
+        save_tensor_png(out_base, args.out_dir / f"{stem}_baseline76.png")
+        panels.append(out_base)
+        labels.append("Baseline76")
+
+    # 2. Run Student 43L (E4M3)
     t0 = time.time()
     student = load_student_any_res(args.init_pack, args.ckpt, pw, ph, device)
     student.qat = not args.fp32
@@ -137,28 +224,35 @@ def main():
                 out_stu = student(img_pad, history=prev, seed=t).float()
             prev = out_stu
     out_stu = out_stu[:, :, :orig_h, :orig_w].clamp(0.0, 1.0)
-    print(f"Student 43L ({'FP32' if args.fp32 else 'E4M3'}) done in {time.time() - t0:.2f}s")
-
-    stem = args.image.stem
-    save_tensor_png(img, args.out_dir / f"{stem}_input.png")
+    delta_s = (out_stu - img).abs().mean().item()
+    print(f"Student 43L ({'FP32' if args.fp32 else 'E4M3'}) done in {time.time() - t0:.2f}s | mean|delta|={delta_s:.5f}")
     save_tensor_png(out_stu, args.out_dir / f"{stem}_student43.png")
+    panels.append(out_stu)
+    labels.append("Student43")
 
     del student
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    panels = [img, out_stu]
-    labels = ["Input", "Student43"]
-
-    # 2. Optionally run 4K Teacher
+    # 3. Optionally run 4K Teacher
     if args.teacher_pack is not None:
         t1 = time.time()
         out_tea = run_teacher_single(args.teacher_pack, img_pad, device, args.iters)
         out_tea = out_tea[:, :, :orig_h, :orig_w].clamp(0.0, 1.0)
-        print(f"Teacher 70L done in {time.time() - t1:.2f}s")
+        delta_t = (out_tea - img).abs().mean().item()
+        print(f"Teacher 70L done in {time.time() - t1:.2f}s | mean|delta|={delta_t:.5f}")
         save_tensor_png(out_tea, args.out_dir / f"{stem}_teacher.png")
         panels.append(out_tea)
         labels.append("Teacher")
+
+        def _psnr(a: torch.Tensor, b: torch.Tensor) -> float:
+            mse = F.mse_loss(a.float(), b.float()).item()
+            return 10.0 * np.log10(1.0 / max(mse, 1e-10))
+
+        print(f"PSNR vs Teacher | Input={_psnr(img, out_tea):.2f} dB", end="")
+        if out_base is not None:
+            print(f" | Baseline76={_psnr(out_base, out_tea):.2f} dB", end="")
+        print(f" | Student43={_psnr(out_stu, out_tea):.2f} dB")
 
     # 3. Save full side-by-side strip + 512x512 center detail crop strip
     def make_strip(tensors: list[torch.Tensor]) -> Image.Image:
