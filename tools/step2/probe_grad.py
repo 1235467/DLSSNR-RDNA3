@@ -15,8 +15,8 @@ def main():
     args = ap.parse_args()
 
     m = StudentNRNet(args.init_pack, 512, 512, grad_checkpoint=True).cuda().train()
-    print("Patched q8 targets:", [(mod.__name__, attr) for mod, attr in m._q8_targets])
-    print("Patched swin_core targets:", [(mod.__name__, attr) for mod, attr in m._swin_targets])
+    print("Patched q8/round8 targets:", [(mod.__name__, attr) for mod, attr, _ in m._q8_targets])
+    print("Patched swin_core targets:", [(mod.__name__, attr) for mod, attr, _ in m._swin_targets])
 
     x = torch.rand(1, 3, 512, 512, device="cuda")
     m.zero_grad(set_to_none=True)

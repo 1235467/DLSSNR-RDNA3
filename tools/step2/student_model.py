@@ -231,16 +231,16 @@ class StudentNRNet(nn.Module):
         import dlssnr.quant as _quant_mod
         self._orig_q8 = _quant_mod.q8
         self._orig_swin_core = _swin_mod.swin_core
-        self._q8_targets: list[tuple[object, str]] = []
-        self._swin_targets: list[tuple[object, str]] = []
+        self._q8_targets: list[tuple[object, str, object]] = []
+        self._swin_targets: list[tuple[object, str, object]] = []
         for mod_name, mod in list(sys.modules.items()):
             if mod is None or not (mod_name == "dlssnr" or mod_name.startswith("dlssnr.")):
                 continue
             for attr_name, attr_val in list(vars(mod).items()):
-                if attr_val is self._orig_q8:
-                    self._q8_targets.append((mod, attr_name))
+                if attr_val is self._orig_q8 or (attr_name in ("q8", "round8") and callable(attr_val)):
+                    self._q8_targets.append((mod, attr_name, attr_val))
                 elif attr_val is self._orig_swin_core:
-                    self._swin_targets.append((mod, attr_name))
+                    self._swin_targets.append((mod, attr_name, attr_val))
 
     def _build_skip_sources(self) -> list[int | None]:
         index = {(s.block, s.layer): s.index for s in self.plan}
@@ -267,9 +267,9 @@ class StudentNRNet(nn.Module):
         )
         new_q8 = q8_ste if qat_flag else (lambda t: t)
 
-        for mod, attr in self._swin_targets:
+        for mod, attr, _ in self._swin_targets:
             setattr(mod, attr, new_swin_core)
-        for mod, attr in self._q8_targets:
+        for mod, attr, _ in self._q8_targets:
             setattr(mod, attr, new_q8)
 
         try:
@@ -300,10 +300,10 @@ class StudentNRNet(nn.Module):
                     skip_val = skip_val[0]
                 return layer(prev, skip_val)
         finally:
-            for mod, attr in self._swin_targets:
-                setattr(mod, attr, self._orig_swin_core)
-            for mod, attr in self._q8_targets:
-                setattr(mod, attr, self._orig_q8)
+            for mod, attr, orig in self._swin_targets:
+                setattr(mod, attr, orig)
+            for mod, attr, orig in self._q8_targets:
+                setattr(mod, attr, orig)
 
     def forward(self, image: torch.Tensor, history: torch.Tensor | None = None, seed: int = 0) -> torch.Tensor:
         """Forward pass on [1, 3, H, W] (H, W divisible by 64) -> [1, 3, H, W] in [0, 1]."""
