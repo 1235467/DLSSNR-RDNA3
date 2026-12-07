@@ -213,8 +213,12 @@ class StudentNRNet(nn.Module):
             if fn is not type(sub).forward:
                 sub.forward = fn.__get__(sub, type(sub))
 
-        # 3. Promote weight buffers to trainable nn.Parameters (keep SplitFfwd packed ffwd_a/b frozen for exact 1:1 export)
-        _promote_buffers_to_params(self, skip_names={"_noise", "expand_in", "expand_hidden", "contract"})
+        # 3. Promote weight buffers to trainable nn.Parameters
+        # Keep SplitFfwd packed ffwd_a/b frozen (exact 1:1 export) and freeze exp_bias/head_scale (unexported & exp2-sensitive)
+        _promote_buffers_to_params(
+            self,
+            skip_names={"_noise", "expand_in", "expand_hidden", "contract", "exp_bias", "head_scale"},
+        )
         for spec, layer in zip(self.plan, self.layers):
             if hasattr(layer, "params"):
                 _prune_swin_mlp_ratio2(layer.params)

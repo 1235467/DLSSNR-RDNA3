@@ -233,7 +233,7 @@ def main():
     ap.add_argument("--delta-weight", type=float, default=3.0, help="Explicit residual Charbonnier(pred-inp, tgt-inp) weight")
     ap.add_argument("--no-delta-sampling", action="store_true", help="Disable |delta|-weighted burst sampling")
     ap.add_argument("--bptt-frames", type=int, default=4, help="Unrolled frames in Stage 2/3")
-    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--save-latest-every", type=int, default=250, help="Overwrite latest.pt every N steps for fast disconnect recovery")
@@ -472,7 +472,7 @@ def main():
             )
             vit_tot = sum(1 for spec in model.plan if spec.block in (11, 12, 13))
             print(f"[Grad-Flow Check] trainable tensors with non-zero grad: {n_got}/{n_req} | ViT layers with grad: {vit_got}/{vit_tot}")
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
         if torch.isfinite(grad_norm):
             scaler.step(opt)
             scaler.update()
