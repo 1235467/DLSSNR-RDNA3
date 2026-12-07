@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -242,17 +243,24 @@ class StudentNRNet(nn.Module):
         return sources
 
     def _run_layer(self, spec, layer, prev, skip_val, image, history, seed: int):
-        import dlssnr.layers.swin as swin_mod
-        import dlssnr.quant as quant_mod
-
-        # Temporarily route swin_core and q8 through our differentiable student implementations
-        orig_swin_core = swin_mod.swin_core
-        orig_q8 = quant_mod.q8
+        # Route swin_core and q8 in EVERY loaded dlssnr.* module (many do `from ..quant import q8`)
         qat_flag = self.qat
-        swin_mod.swin_core = lambda p, x, sx, sy, accumulator=False: _student_swin_core(
+        new_swin_core = lambda p, x, sx, sy, accumulator=False: _student_swin_core(
             p, x, sx, sy, qat=qat_flag, accumulator=accumulator
         )
-        quant_mod.q8 = q8_ste if qat_flag else (lambda t: t)
+        new_q8 = q8_ste if qat_flag else (lambda t: t)
+
+        saved_swin: list[tuple[object, object]] = []
+        saved_q8: list[tuple[object, object]] = []
+        for mod_name, mod in list(sys.modules.items()):
+            if mod is None or not (mod_name == "dlssnr" or mod_name.startswith("dlssnr.")):
+                continue
+            if hasattr(mod, "swin_core"):
+                saved_swin.append((mod, getattr(mod, "swin_core")))
+                setattr(mod, "swin_core", new_swin_core)
+            if hasattr(mod, "q8"):
+                saved_q8.append((mod, getattr(mod, "q8")))
+                setattr(mod, "q8", new_q8)
 
         try:
             if spec.kind == "PreBlock":
@@ -282,8 +290,10 @@ class StudentNRNet(nn.Module):
                     skip_val = skip_val[0]
                 return layer(prev, skip_val)
         finally:
-            swin_mod.swin_core = orig_swin_core
-            quant_mod.q8 = orig_q8
+            for mod, orig in saved_swin:
+                setattr(mod, "swin_core", orig)
+            for mod, orig in saved_q8:
+                setattr(mod, "q8", orig)
 
     def forward(self, image: torch.Tensor, history: torch.Tensor | None = None, seed: int = 0) -> torch.Tensor:
         """Forward pass on [1, 3, H, W] (H, W divisible by 64) -> [1, 3, H, W] in [0, 1]."""

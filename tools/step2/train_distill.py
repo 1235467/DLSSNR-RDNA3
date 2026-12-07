@@ -462,6 +462,16 @@ def main():
         step_dratio /= valid_micro
 
         scaler.unscale_(opt)
+        if step == start_step + 1:
+            n_req = sum(1 for p in model.parameters() if p.requires_grad)
+            n_got = sum(1 for p in model.parameters() if p.requires_grad and p.grad is not None and float(p.grad.abs().sum().item()) > 0.0)
+            vit_got = sum(
+                1 for spec, layer in zip(model.plan, model.layers)
+                if spec.block in (11, 12, 13)
+                and any(p.grad is not None and float(p.grad.abs().sum().item()) > 0.0 for p in layer.parameters() if p.requires_grad)
+            )
+            vit_tot = sum(1 for spec in model.plan if spec.block in (11, 12, 13))
+            print(f"[Grad-Flow Check] trainable tensors with non-zero grad: {n_got}/{n_req} | ViT layers with grad: {vit_got}/{vit_tot}")
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         if torch.isfinite(grad_norm):
             scaler.step(opt)
