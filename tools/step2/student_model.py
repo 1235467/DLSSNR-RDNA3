@@ -21,7 +21,12 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint as grad_ckpt
 
-from nr_io import EXP_OFFSET, EXP_SLOPE, load_nrmodel_as_weights, q8_ste
+from nr_io import E4M3_MAX, EXP_OFFSET, EXP_SLOPE, load_nrmodel_as_weights, q8_ste
+
+
+def _clamp_e4m3(x: torch.Tensor) -> torch.Tensor:
+    """Keep unnormalized 43-layer activations inside the E4M3 range [-448, 448] without rounding."""
+    return x.clamp(-E4M3_MAX, E4M3_MAX)
 
 # Disable Triton/torch.compile inside dlssnr-pytorch so PyTorch autograd + grad_ckpt + STE QAT work cleanly
 os.environ.setdefault("DLSS5_TRITON", "0")
@@ -109,7 +114,7 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
         HEAD_DIM, NORM_FLOOR, SUM_FLOOR, TOKENS, _from_windows, _to_windows,
     )
 
-    q = q8_ste if qat else (lambda t: t)
+    q = q8_ste if qat else _clamp_e4m3
     _, C, H, W = x.shape
     heads = params.heads
     tokens, grid = _to_windows(x, shift_y, shift_x)  # [Nwin, 64, C]
@@ -269,7 +274,7 @@ class StudentNRNet(nn.Module):
         new_swin_core = lambda p, x, sx, sy, accumulator=False: _student_swin_core(
             p, x, sx, sy, qat=qat_flag, accumulator=accumulator
         )
-        new_q8 = q8_ste if qat_flag else (lambda t: t)
+        new_q8 = q8_ste if qat_flag else _clamp_e4m3
 
         for mod, attr, _ in self._swin_targets:
             setattr(mod, attr, new_swin_core)
@@ -290,7 +295,7 @@ class StudentNRNet(nn.Module):
                 lifted = torch.einsum("ck,bkhw->bchw", layer.lift, feats)
                 wide, acc = _student_swin_core(layer.params, lifted, spec.shift_x, spec.shift_y, qat=qat_flag, accumulator=True)
                 pooled = F.avg_pool2d(acc, 2, 2)
-                return pooled, (q8_ste(wide) if qat_flag else wide)
+                return pooled, (q8_ste(wide) if qat_flag else _clamp_e4m3(wide))
             elif spec.kind == "PostBlock":
                 up = F.interpolate(prev, scale_factor=2, mode="nearest")
                 mixed = up * layer.main_gain + skip_val[1] * layer.skip_gain
