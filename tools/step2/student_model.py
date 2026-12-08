@@ -92,9 +92,10 @@ def _init_c32_fixp_vomerge(params, block: int) -> None:
         prob = exp_bias[0].clone()
         w_vo = qkv[64:96].clone()
     else:
-        # Encoder C=32 (blocks 0, 1, 2): derive initial row-stochastic P from exp2(exp_bias)
-        # and exact algebraic merge W_vo = out_proj @ W_v
-        w = torch.exp2(exp_bias[0] - exp_bias[0].max(dim=-1, keepdim=True).values)
+        # Encoder C=32 (blocks 0, 1, 2): derive initial row-stochastic P from the exact exponent ramp
+        # 2^(32 * (clamp(exp_bias, 1.03125, 1.5693359375) - 1) - 15), and exact merge W_vo = out_proj @ W_v
+        ramp = exp_bias[0].clamp(1.03125, 1.5693359375)
+        w = torch.exp2(32.0 * (ramp - 1.0) - 15.0)
         prob = (w / w.sum(dim=-1, keepdim=True).clamp_min(1e-6)).contiguous()
         w_vo = (out_proj @ qkv[64:96]).contiguous()
 
@@ -108,16 +109,21 @@ def _init_c32_fixp_vomerge(params, block: int) -> None:
 
 
 def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
+                       x_wide: torch.Tensor | None = None,
                        qat: bool = False, accumulator: bool = False):
     """Differentiable Swin block body matching step0-bench (NR_MLP_RATIO=2, ReLU, NR_FIXP+NR_VOMERGE on C=32)."""
     from dlssnr.layers.swin import (
-        HEAD_DIM, NORM_FLOOR, SUM_FLOOR, TOKENS, _from_windows, _to_windows,
+        EXP_HIGH, EXP_LOW, HEAD_DIM, NORM_FLOOR, SUM_FLOOR, TOKENS, _from_windows, _to_windows,
     )
 
     q = q8_ste if qat else _clamp_e4m3
     _, C, H, W = x.shape
     heads = params.heads
     tokens, grid = _to_windows(x, shift_y, shift_x)  # [Nwin, 64, C]
+    if x_wide is not None and x_wide is not x:
+        res_tokens, _ = _to_windows(x_wide, shift_y, shift_x)
+    else:
+        res_tokens = tokens
     qx = q(tokens)
 
     # --- Stage 1: MLP with ReLU (NR_SACT=1) and NR_MLP_RATIO=2 ---
@@ -137,7 +143,7 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
         wc = q(params.contract)
         mlp_out = torch.matmul(qh, wc.t())
 
-    y = tokens * params.mlp_scale.view(1, 1, C) + mlp_out
+    y = res_tokens * params.mlp_scale.view(1, 1, C) + mlp_out
 
     # --- Stage 2: Window Attention ---
     qy = q(y)
@@ -152,7 +158,8 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
         wqkv = q(params.qkv)
         qkv = torch.matmul(qy, wqkv.t()).view(-1, TOKENS, heads, 3, HEAD_DIM)
         Q, K, V = qkv[:, :, :, 0, :], qkv[:, :, :, 1, :], qkv[:, :, :, 2, :]
-        # L2-normalized Q/K and exp2 softmax in fp32 for numerical stability under bf16/fp16 autocast
+        # L2-normalized Q/K and exact exponent ramp in fp32:
+        # dlssnr swin.py bit-shift ((ramp_f16 & 0x3FF) << 5) == 2^(32 * (ramp - 1.0) - 15.0)
         norm_floor = max(float(NORM_FLOOR), 1e-6)
         sum_floor = max(float(SUM_FLOOR), 1e-6)
         Qf = Q.float()
@@ -163,8 +170,8 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
         Kf = q(Kf)
         # [Nwin, heads, 64, 64]
         logits = torch.einsum("nqhd,nkhd->nhqk", Qf, Kf)
-        # Exponent ramp matching fswin_t.comp baked exp bias
-        prob_w = torch.exp2((logits * EXP_SLOPE + params.exp_bias.float().unsqueeze(0)).clamp(-16.0, 16.0))
+        ramp = (logits * EXP_SLOPE + params.exp_bias.float().unsqueeze(0)).clamp(EXP_LOW, EXP_HIGH)
+        prob_w = torch.exp2(32.0 * (ramp - 1.0) - 15.0)
         prob = q(prob_w / prob_w.sum(dim=-1, keepdim=True).clamp_min(sum_floor)).to(V.dtype)
         V = q(V)
         ctx = torch.einsum("nhqk,nkhd->nqhd", prob, V).reshape(-1, TOKENS, C)
@@ -234,12 +241,12 @@ class StudentNRNet(nn.Module):
         from dlssnr.io import Controls
         self.controls = Controls()
 
-        # Discover EVERY module attribute across dlssnr.* that aliases dlssnr.quant.q8 or dlssnr.layers.swin.swin_core
-        # (e.g. `from ..quant import q8 as round8` in swin.py/vit.py/splitswin.py)
+        # Discover EVERY module attribute across dlssnr.* that aliases q8/round8 or swin_core/swin_block
         import dlssnr.layers.swin as _swin_mod
         import dlssnr.quant as _quant_mod
         self._orig_q8 = _quant_mod.q8
         self._orig_swin_core = _swin_mod.swin_core
+        self._orig_swin_block = _swin_mod.swin_block
         self._q8_targets: list[tuple[object, str, object]] = []
         self._swin_targets: list[tuple[object, str, object]] = []
         for mod_name, mod in list(sys.modules.items()):
@@ -248,7 +255,9 @@ class StudentNRNet(nn.Module):
             for attr_name, attr_val in list(vars(mod).items()):
                 if attr_val is self._orig_q8 or (attr_name in ("q8", "round8") and callable(attr_val)):
                     self._q8_targets.append((mod, attr_name, attr_val))
-                elif attr_val is self._orig_swin_core:
+                elif attr_val is self._orig_swin_core or attr_val is self._orig_swin_block or (
+                    attr_name in ("swin_core", "swin_block") and callable(attr_val)
+                ):
                     self._swin_targets.append((mod, attr_name, attr_val))
 
     def _build_skip_sources(self) -> list[int | None]:
@@ -271,8 +280,8 @@ class StudentNRNet(nn.Module):
     def _run_layer(self, spec, layer, prev, skip_val, image, history, seed: int):
         # Route every swin_core and q8/round8 alias across dlssnr.* through our differentiable student ops
         qat_flag = self.qat
-        new_swin_core = lambda p, x, sx, sy, accumulator=False: _student_swin_core(
-            p, x, sx, sy, qat=qat_flag, accumulator=accumulator
+        new_swin_core = lambda p, x, sx, sy, x_wide=None, accumulator=False: _student_swin_core(
+            p, x, sx, sy, x_wide=x_wide, qat=qat_flag, accumulator=accumulator
         )
         new_q8 = q8_ste if qat_flag else _clamp_e4m3
 

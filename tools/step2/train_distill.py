@@ -233,7 +233,7 @@ def main():
     ap.add_argument("--delta-weight", type=float, default=3.0, help="Explicit residual Charbonnier(pred-inp, tgt-inp) weight")
     ap.add_argument("--no-delta-sampling", action="store_true", help="Disable |delta|-weighted burst sampling")
     ap.add_argument("--bptt-frames", type=int, default=4, help="Unrolled frames in Stage 2/3")
-    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--save-latest-every", type=int, default=250, help="Overwrite latest.pt every N steps for fast disconnect recovery")
@@ -473,7 +473,8 @@ def main():
             vit_tot = sum(1 for spec in model.plan if spec.block in (11, 12, 13))
             print(f"[Grad-Flow Check] trainable tensors with non-zero grad: {n_got}/{n_req} | ViT layers with grad: {vit_got}/{vit_tot}")
         grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
-        if torch.isfinite(grad_norm):
+        spike_skip = (step > 300) and torch.isfinite(grad_norm) and (float(grad_norm) > 25.0)
+        if torch.isfinite(grad_norm) and not spike_skip:
             scaler.step(opt)
             scaler.update()
             running_loss += step_loss
@@ -484,12 +485,15 @@ def main():
             running_count += 1
         else:
             nan_skips += 1
-            if nan_skips <= 10:
-                bad = [
-                    n for n, p in model.named_parameters()
-                    if p.grad is not None and not torch.isfinite(p.grad).all()
-                ][:5]
-                print(f"[WARN] step {step}: non-finite grad_norm ({grad_norm}), skipping step! bad params: {bad}")
+            if nan_skips <= 20:
+                if spike_skip:
+                    print(f"[WARN] step {step}: grad_norm spike ({float(grad_norm):.1f} > 25.0), skipping step to protect weights")
+                else:
+                    bad = [
+                        n for n, p in model.named_parameters()
+                        if p.grad is not None and not torch.isfinite(p.grad).all()
+                    ][:5]
+                    print(f"[WARN] step {step}: non-finite grad_norm ({grad_norm}), skipping step! bad params: {bad}")
             opt.zero_grad(set_to_none=True)
             if use_scaler:
                 scaler.update()
