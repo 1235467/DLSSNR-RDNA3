@@ -124,17 +124,19 @@ def run_custom_variant(
     pre_post_mod.swin_core = custom_swin
     try:
         outs = {}
+        prev_kind = None
         for spec, layer in zip(reindexed, kept_layers):
             i = spec.index
             sk = skip_sources[i]
             sv = None if sk is None else outs[sk]
             pv = outs[i - 1] if i > 0 else None
             if isinstance(pv, tuple) and spec.kind != "SplitFfwdProj":
-                pv = pv[0]
+                # SplitProjPool returns (projection_1_32, pooled_1_64); SplitFinalHead wants pooled (tuple[1])!
+                pv = pv[1] if prev_kind == "SplitProjPool" else pv[0]
             if spec.kind == "PreBlock":
                 out = layer(img_pad)
             elif spec.kind == "PostBlock":
-                out = layer(pv, sv, img_pad)
+                out = layer(pv, sv[1] if isinstance(sv, tuple) else sv, img_pad)
             elif spec.kind == "SplitFfwdProj":
                 out = layer(pv)
             else:
@@ -142,6 +144,7 @@ def run_custom_variant(
                     sv = sv[dec_skip_idx]
                 out = layer(pv, sv)
             outs[i] = out
+            prev_kind = spec.kind
         res = outs[len(reindexed) - 1]
         if isinstance(res, tuple):
             res = res[0]
@@ -163,20 +166,9 @@ def main():
     import dlssnr.layers.split_swin as ss_mod
     import dlssnr.layers.vit as vit_mod
 
-    print("=== 1. Inspecting DecInputUpsample & SplitProjPool ===")
-    print(inspect.getsource(dec_mod))
-    for name in ("SplitProjPool", "SplitQKVAttn"):
-        if hasattr(ss_mod, name):
-            print(f"--- split_swin.{name} ---")
-            print(inspect.getsource(getattr(ss_mod, name)))
-
-    print("=== 2. Checking vit.py / split_swin.py for int16 bit-shift softmax ===")
-    for mname, mod in [("vit.py", vit_mod), ("split_swin.py", ss_mod)]:
-        src = inspect.getsource(mod)
-        hits = [line for line in src.splitlines() if "int16" in line or "0x3FF" in line or "<< 5" in line or "softmax" in line.lower() or "exp" in line.lower()]
-        print(f"--- {mname} hits ---")
-        for h in hits[:25]:
-            print("  ", h)
+    import dlssnr.model as model_mod
+    print("=== 0. dlssnr.model.NRNet.run ===")
+    print(inspect.getsource(model_mod.NRNet.run))
 
     # 2. Exact zero-grad parameter check on StudentNRNet
     print("\n=== 3. Checking which trainable tensors get 0 grad in StudentNRNet ===")
