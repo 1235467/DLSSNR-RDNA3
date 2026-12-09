@@ -193,11 +193,13 @@ class StudentNRNet(nn.Module):
         crop_h: int = 512,
         grad_checkpoint: bool = True,
         kept_blocks: set[int] | None = None,
+        mlp_ratio2_max_c: int = 256,
     ):
         super().__init__()
         from dlssnr.model import NRNet
 
         self.kept_blocks = set(KEPT_BLOCKS if kept_blocks is None else kept_blocks)
+        self.mlp_ratio2_max_c = int(mlp_ratio2_max_c)
         weights = load_nrmodel_as_weights(init_pack, network="small")
         full = NRNet(weights, crop_w, crop_h, network="small")
 
@@ -243,7 +245,8 @@ class StudentNRNet(nn.Module):
         )
         for spec, layer in zip(self.plan, self.layers):
             if hasattr(layer, "params"):
-                _prune_swin_mlp_ratio2(layer.params)
+                if layer.params.channels <= self.mlp_ratio2_max_c:
+                    _prune_swin_mlp_ratio2(layer.params)
                 if spec.block in FIXP_C32_BLOCKS:
                     _init_c32_fixp_vomerge(layer.params, spec.block)
 
@@ -332,16 +335,24 @@ class StudentNRNet(nn.Module):
 
         try:
             if spec.kind == "PreBlock":
+                from dlssnr.layers.pre_post import CONSTANT_FEATURE, _centred_colour
+
                 layer.controls.seed = seed
                 _, _, h, w = image.shape
-                colour = (image - 0.5) * 0.125
-                hist = ((history - 0.5) * 0.125) if history is not None else colour
-                noise = layer.noise(h, w, image.device).to(image.dtype)
-                ones = torch.ones((1, 1, h, w), device=image.device, dtype=image.dtype)
-                zeros = torch.zeros((1, 1, h, w), device=image.device, dtype=image.dtype)
-                cond = torch.tensor(layer.controls.conditioning(), device=image.device, dtype=image.dtype).view(1, 5, 1, 1).expand(1, 5, h, w)
-                feats = torch.cat([noise, ones, colour, hist, cond, zeros], dim=1)
-                lifted = torch.einsum("ck,bkhw->bchw", layer.lift, feats)
+                colour = _centred_colour(image)
+                hist = _centred_colour(history) if history is not None else colour
+                noise = layer.noise(h, w, image.device).to(colour.dtype)
+                konst = torch.full((1, 1, h, w), float(CONSTANT_FEATURE), device=image.device, dtype=colour.dtype)
+                zeros = torch.zeros((1, 1, h, w), device=image.device, dtype=colour.dtype)
+                cond = (
+                    torch.tensor(layer.controls.conditioning(), device=image.device)
+                    .to(torch.float16)
+                    .to(colour.dtype)
+                    .view(1, 5, 1, 1)
+                    .expand(1, 5, h, w)
+                )
+                feats = torch.cat([noise, konst, colour, hist, cond, zeros], dim=1)
+                lifted = torch.einsum("ck,bkhw->bchw", layer.lift.to(feats.dtype), feats)
                 wide, acc = _student_swin_core(layer.params, lifted, spec.shift_x, spec.shift_y, qat=qat_flag, accumulator=True)
                 pooled = F.avg_pool2d(acc, 2, 2)
                 return pooled, (q8_ste(wide) if qat_flag else _clamp_e4m3(wide))

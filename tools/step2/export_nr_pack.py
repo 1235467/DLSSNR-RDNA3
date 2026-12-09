@@ -74,19 +74,18 @@ def _pack_nrmodel1(entries: dict[str, bytes], out_path: Path) -> None:
     print(f"Wrote {out_path}: {len(names)} entries, {out_path.stat().st_size / 2**20:.2f} MiB")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--base-pack", type=Path, required=True, help="Base CC_SMALL_FP8_EXPERIMENTAL.bin")
-    ap.add_argument("--ckpt", type=Path, required=True, help="Trained student_final.pt checkpoint")
-    ap.add_argument("--out", type=Path, required=True, help="Output pruned NRMODEL1 .bin pack")
-    args = ap.parse_args()
-
-    # 1. Load checkpoint first so we know kept_blocks (defaults to 43L KEPT_BLOCKS)
-    ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+def export_student_to_nrmodel(base_pack: Path, ckpt_or_path: dict | Path, out_path: Path) -> None:
+    # 1. Load checkpoint first so we know kept_blocks & mlp_ratio2_max_c
+    ckpt = (
+        torch.load(ckpt_or_path, map_location="cpu", weights_only=False)
+        if isinstance(ckpt_or_path, (str, Path))
+        else ckpt_or_path
+    )
     kept_blocks = set(ckpt.get("kept_blocks", KEPT_BLOCKS))
+    mlp_ratio2_max_c = int(ckpt.get("mlp_ratio2_max_c", 256))
 
     # 2. Start from kept-block entries in base pack (preserves untouched metadata/scalars)
-    base_entries = read_nrmodel_entries(args.base_pack)
+    base_entries = read_nrmodel_entries(base_pack)
     out_entries: dict[str, bytes] = {}
     for name, raw in base_entries.items():
         m = _BLOCK_RE.search(name)
@@ -100,7 +99,14 @@ def main():
         out_entries[key] = val
 
     # 3. Load trained Student checkpoint
-    model = StudentNRNet(args.base_pack, crop_w=512, crop_h=512, grad_checkpoint=False, kept_blocks=kept_blocks)
+    model = StudentNRNet(
+        base_pack,
+        crop_w=512,
+        crop_h=512,
+        grad_checkpoint=False,
+        kept_blocks=kept_blocks,
+        mlp_ratio2_max_c=mlp_ratio2_max_c,
+    )
     model_sd = model.state_dict()
     filtered = {k: v for k, v in ckpt["state_dict"].items() if k in model_sd and model_sd[k].shape == v.shape}
     model.load_state_dict(filtered, strict=False)
@@ -190,7 +196,16 @@ def main():
         if spec.kind in ("SplitQKVAttn", "SplitAttn"):
             _set_existing(_entry_name(b, l, "qkv"), encode_e4m3_bytes(layer.qkv.t()))
 
-    _pack_nrmodel1(out_entries, args.out)
+    _pack_nrmodel1(out_entries, out_path)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-pack", type=Path, required=True, help="Base CC_SMALL_FP8_EXPERIMENTAL.bin")
+    ap.add_argument("--ckpt", type=Path, required=True, help="Trained student_final.pt checkpoint")
+    ap.add_argument("--out", type=Path, required=True, help="Output pruned NRMODEL1 .bin pack")
+    args = ap.parse_args()
+    export_student_to_nrmodel(args.base_pack, args.ckpt, args.out)
 
 
 if __name__ == "__main__":

@@ -54,8 +54,17 @@ def pad_to_64(x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 
 
 def load_student_any_res(init_pack: Path, ckpt_path: Path, pw: int, ph: int, device: torch.device) -> StudentNRNet:
-    model = StudentNRNet(init_pack, crop_w=pw, crop_h=ph, grad_checkpoint=False).to(device)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    kept_blocks = ckpt.get("kept_blocks", None)
+    mlp_ratio2_max_c = int(ckpt.get("mlp_ratio2_max_c", 256))
+    model = StudentNRNet(
+        init_pack,
+        crop_w=pw,
+        crop_h=ph,
+        grad_checkpoint=False,
+        kept_blocks=set(kept_blocks) if kept_blocks is not None else None,
+        mlp_ratio2_max_c=mlp_ratio2_max_c,
+    ).to(device)
     sd = ckpt["state_dict"]
     model_sd = model.state_dict()
     filtered = {}

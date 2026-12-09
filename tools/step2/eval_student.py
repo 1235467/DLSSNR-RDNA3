@@ -160,10 +160,21 @@ def main():
     val_files = [p for i, p in enumerate(cache_files) if len(cache_files) >= 10 and (i % 10 == 9)] or cache_files[-1:]
     print(f"Evaluating on {len(val_files)} held-out validation bursts (crop={args.crop}, frames={args.frames})...")
 
-    # Load Student 43L
-    student = StudentNRNet(args.init_pack, crop_w=args.crop, crop_h=args.crop, grad_checkpoint=False).to(device)
+    # Load Student
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    student.load_state_dict(ckpt["state_dict"], strict=True)
+    kept_blocks = ckpt.get("kept_blocks", None)
+    mlp_ratio2_max_c = int(ckpt.get("mlp_ratio2_max_c", 256))
+    student = StudentNRNet(
+        args.init_pack,
+        crop_w=args.crop,
+        crop_h=args.crop,
+        grad_checkpoint=False,
+        kept_blocks=set(kept_blocks) if kept_blocks is not None else None,
+        mlp_ratio2_max_c=mlp_ratio2_max_c,
+    ).to(device)
+    model_sd = student.state_dict()
+    filtered = {k: v for k, v in ckpt["state_dict"].items() if k in model_sd and model_sd[k].shape == v.shape}
+    student.load_state_dict(filtered, strict=False)
     student.eval()
     print(f"Loaded Student checkpoint: {args.ckpt} (step={ckpt.get('step', '?')}, stage={ckpt.get('stage', '?')})")
 
