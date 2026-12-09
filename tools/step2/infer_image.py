@@ -103,28 +103,59 @@ def run_baseline_small_single(init_pack: Path, img_pad: torch.Tensor, device: to
         print(f"Baseline 76L: detected {len(fixp_param_ids)} NR_FIXP+NR_VOMERGE C=32 layers")
 
     orig_swin_core = swin_mod.swin_core
+    orig_swin_block = swin_mod.swin_block
     orig_pre_post_swin = pre_post_mod.swin_core
+    pre_param_id = id(net.layers[0].params)
 
-    def patched_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int, accumulator: bool = False):
-        if id(params) not in fixp_param_ids:
-            return orig_swin_core(params, x, shift_x, shift_y, accumulator=accumulator)
+    def patched_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
+                          x_wide: torch.Tensor | None = None, accumulator: bool = False):
+        # CC_SMALL_FP8_EXPERIMENTAL uses ReLU (NR_SACT=1) on all Swin blocks except PreBlock,
+        # and NR_FIXP + NR_VOMERGE on decoder C=32 blocks (28, 29, 30).
+        is_fixp = id(params) in fixp_param_ids
+        is_pre = id(params) == pre_param_id
+        if is_pre and not is_fixp:
+            return orig_swin_block(params, x, shift_x, shift_y, x_wide=x_wide, accumulator=accumulator)
         _, C, H, W = x.shape
+        heads = params.heads
         tokens, grid = swin_mod._to_windows(x, shift_y, shift_x)
+        res_tokens = swin_mod._to_windows(x_wide, shift_y, shift_x)[0] if (x_wide is not None and x_wide is not x) else tokens
         qx = q8(tokens)
-        # MLP (standard 4C hidden with GELU/SiLU matching dlssnr.layers.swin)
-        h = F.silu(torch.matmul(qx, q8(params.expand).t()))
-        mlp_out = torch.matmul(q8(h), q8(params.contract).t())
-        y = tokens * params.mlp_scale.view(1, 1, C) + mlp_out
-        # Fixed probability table + merged W_vo in qkv[64:96]
+        pre_act = torch.matmul(qx, q8(params.expand).t())
+        h = swin_mod.activation(pre_act) if is_pre else F.relu(pre_act)
+        qh = q8(h)
+        if heads > 1:
+            hd = C // heads
+            hg = params.expand.shape[0] // heads
+            mid_out = torch.einsum("nthk,hdk->nthd", qh.view(-1, swin_mod.TOKENS, heads, hg),
+                                   q8(params.mid).view(heads, hd, hg)).reshape(-1, swin_mod.TOKENS, C)
+            mlp_out = torch.matmul(q8(mid_out), q8(params.contract).t())
+        else:
+            mlp_out = torch.matmul(qh, q8(params.contract).t())
+        y = res_tokens * params.mlp_scale.view(1, 1, C) + mlp_out
         qy = q8(y)
-        p_mat = q8(params.exp_bias[0])
-        w_vo = q8(params.qkv[64:96])
-        ctx = torch.matmul(p_mat.unsqueeze(0), torch.matmul(qy, w_vo.t()))
-        out_acc = y * params.attn_scale.view(1, 1, C) + ctx
+        if is_fixp:
+            p_mat = q8(params.exp_bias[0])
+            w_vo = q8(params.qkv[64:96])
+            ctx = torch.matmul(p_mat.unsqueeze(0), torch.matmul(qy, w_vo.t()))
+            out_acc = y * params.attn_scale.view(1, 1, C) + ctx
+        else:
+            qkv = torch.matmul(qy, q8(params.qkv).t()).view(-1, swin_mod.TOKENS, heads, 3, swin_mod.HEAD_DIM)
+            Q, K, V = qkv[:, :, :, 0, :], qkv[:, :, :, 1, :], qkv[:, :, :, 2, :]
+            Qf = Q.float()
+            Kf = K.float()
+            Qf = q8(Qf / torch.sqrt((Qf * Qf).sum(dim=-1, keepdim=True).clamp_min(swin_mod.NORM_FLOOR)) * params.head_scale.float().view(1, 1, heads, 1))
+            Kf = q8(Kf / torch.sqrt((Kf * Kf).sum(dim=-1, keepdim=True).clamp_min(swin_mod.NORM_FLOOR)))
+            logits = torch.einsum("nqhd,nkhd->nhqk", Qf, Kf)
+            ramp = (logits * swin_mod.EXP_SLOPE + params.exp_bias.float().unsqueeze(0)).clamp(swin_mod.EXP_LOW, swin_mod.EXP_HIGH)
+            prob_w = torch.exp2(32.0 * (ramp - 1.0) - 15.0)
+            prob = q8(prob_w / prob_w.sum(dim=-1, keepdim=True).clamp_min(swin_mod.SUM_FLOOR)).to(V.dtype)
+            ctx = torch.einsum("nhqk,nkhd->nqhd", prob, q8(V)).reshape(-1, swin_mod.TOKENS, C)
+            out_acc = y * params.attn_scale.view(1, 1, C) + torch.matmul(q8(ctx), q8(params.out_proj).t())
         out_map = swin_mod._from_windows(out_acc, grid, H, W)
         return (out_map, out_map) if accumulator else out_map
 
     swin_mod.swin_core = patched_swin_core
+    swin_mod.swin_block = patched_swin_core
     pre_post_mod.swin_core = patched_swin_core
     controls = Controls()
     prev = None
@@ -133,11 +164,12 @@ def run_baseline_small_single(init_pack: Path, img_pad: torch.Tensor, device: to
         for t in range(iters):
             controls.seed = t
             net.layers[0]._history_padded = prev
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.no_grad():
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16) if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.no_grad():
                 out = _run_net_streaming(net, img_pad, controls)
             prev = out.clamp(0.0, 1.0)
     finally:
         swin_mod.swin_core = orig_swin_core
+        swin_mod.swin_block = orig_swin_block
         pre_post_mod.swin_core = orig_pre_post_swin
         net.layers[0]._history_padded = None
     del net, weights
