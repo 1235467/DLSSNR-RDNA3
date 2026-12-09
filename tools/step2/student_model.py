@@ -184,19 +184,27 @@ def _student_swin_core(params, x: torch.Tensor, shift_x: int, shift_y: int,
 
 
 class StudentNRNet(nn.Module):
-    """Differentiable 43-layer pruned Student ready for 3-stage distillation & NRMODEL1 export."""
+    """Differentiable pruned Student (default 43L, or configurable kept_blocks) ready for distillation & NRMODEL1 export."""
 
-    def __init__(self, init_pack: str | Path, crop_w: int = 512, crop_h: int = 512, grad_checkpoint: bool = True):
+    def __init__(
+        self,
+        init_pack: str | Path,
+        crop_w: int = 512,
+        crop_h: int = 512,
+        grad_checkpoint: bool = True,
+        kept_blocks: set[int] | None = None,
+    ):
         super().__init__()
         from dlssnr.model import NRNet
 
+        self.kept_blocks = set(KEPT_BLOCKS if kept_blocks is None else kept_blocks)
         weights = load_nrmodel_as_weights(init_pack, network="small")
         full = NRNet(weights, crop_w, crop_h, network="small")
 
-        # 1. Filter plan & layers to KEPT_BLOCKS (76 -> 43 layers)
+        # 1. Filter plan & layers to self.kept_blocks
         kept_specs, kept_layers = [], []
         for spec, layer in zip(full.plan, full.layers):
-            if spec.block in KEPT_BLOCKS:
+            if spec.block in self.kept_blocks:
                 kept_specs.append(spec)
                 kept_layers.append(layer)
 
@@ -225,11 +233,13 @@ class StudentNRNet(nn.Module):
             if fn is not type(sub).forward:
                 sub.forward = fn.__get__(sub, type(sub))
 
-        # 3. Promote weight buffers to trainable nn.Parameters
-        # Keep SplitFfwd packed ffwd_a/b frozen (exact 1:1 export) and freeze exp_bias/head_scale (unexported & exp2-sensitive)
+        # 3. Promote exportable weight buffers to trainable nn.Parameters
         _promote_buffers_to_params(
             self,
-            skip_names={"_noise", "expand_in", "expand_hidden", "contract", "exp_bias", "head_scale"},
+            skip_names={
+                "_noise", "lift", "expand_in", "expand_hidden", "contract",
+                "exp_bias", "head_scale", "bias", "scale", "temperature",
+            },
         )
         for spec, layer in zip(self.plan, self.layers):
             if hasattr(layer, "params"):
@@ -241,12 +251,19 @@ class StudentNRNet(nn.Module):
         from dlssnr.io import Controls
         self.controls = Controls()
 
-        # Discover EVERY module attribute across dlssnr.* that aliases q8/round8 or swin_core/swin_block
+        # Discover EVERY module attribute across dlssnr.* that aliases q8/round8 or swin_core/swin_block,
+        # plus ViT / SplitSwin non-differentiable bit-shift exponentials
+        import dlssnr.layers.split_swin as _ss_mod
         import dlssnr.layers.swin as _swin_mod
+        import dlssnr.layers.vit as _vit_mod
         import dlssnr.quant as _quant_mod
         self._orig_q8 = _quant_mod.q8
         self._orig_swin_core = _swin_mod.swin_core
         self._orig_swin_block = _swin_mod.swin_block
+        self._vit_mod = _vit_mod
+        self._orig_vit_exp = _vit_mod._approximate_exp
+        self._ss_cls = _ss_mod.SplitQKVAttn
+        self._orig_ss_exp = _ss_mod.SplitQKVAttn.__dict__["exponential"]
         self._q8_targets: list[tuple[object, str, object]] = []
         self._swin_targets: list[tuple[object, str, object]] = []
         for mod_name, mod in list(sys.modules.items()):
@@ -262,14 +279,15 @@ class StudentNRNet(nn.Module):
 
     def _build_skip_sources(self) -> list[int | None]:
         index = {(s.block, s.layer): s.index for s in self.plan}
+        sorted_vit = sorted(b for b in self.kept_blocks if 11 <= b <= 18)
+        prev_vit = {b: (10 if idx_v == 0 else sorted_vit[idx_v - 1]) for idx_v, b in enumerate(sorted_vit)}
         sources: list[int | None] = []
         for s in self.plan:
             src = None
             if s.kind in ("SplitProj", "SplitProjPool", "SplitFinalHead"):
                 src = index[s.block, 1 if s.kind != "SplitFinalHead" else 3]
             elif s.kind == "VitFfnContract":
-                # First ViT block (11) reads SplitFinalHead (block 10, layer 4); subsequent ViT blocks read prev block layer 4
-                src = index[s.block - 1, 4]
+                src = index[prev_vit[s.block], 4]
             elif s.kind == "VitProjection":
                 src = index[s.block, 1]
             elif s.skip_block >= 0:
@@ -278,17 +296,39 @@ class StudentNRNet(nn.Module):
         return sources
 
     def _run_layer(self, spec, layer, prev, skip_val, image, history, seed: int):
-        # Route every swin_core and q8/round8 alias across dlssnr.* through our differentiable student ops
+        # Route every swin_core/swin_block, q8/round8, and ViT/SplitSwin softmax exponential through STE/differentiable ops
         qat_flag = self.qat
         new_swin_core = lambda p, x, sx, sy, x_wide=None, accumulator=False: _student_swin_core(
             p, x, sx, sy, x_wide=x_wide, qat=qat_flag, accumulator=accumulator
         )
         new_q8 = q8_ste if qat_flag else _clamp_e4m3
 
+        vit_mod = self._vit_mod
+        orig_vit_exp = self._orig_vit_exp
+
+        def diff_vit_exp(logits: torch.Tensor) -> torch.Tensor:
+            y = (logits.float() * vit_mod._EXP_SLOPE + vit_mod._EXP_OFFSET).clamp(vit_mod._EXP_LOW, vit_mod._EXP_HIGH)
+            smooth = torch.exp2(16.0 * (y - 1.0) - 15.0).to(logits.dtype)
+            with torch.no_grad():
+                exact = orig_vit_exp(logits)
+            return smooth + (exact.to(smooth.dtype) - smooth).detach()
+
+        orig_ss_exp = self._orig_ss_exp
+
+        @classmethod
+        def diff_ss_exp(cls, logits: torch.Tensor) -> torch.Tensor:
+            y = (logits.float() * cls.EXP_SLOPE + cls.EXP_OFFSET).clamp(cls.EXP_LOW, cls.EXP_HIGH)
+            smooth = torch.exp2(32.0 * (y - 1.0) - 15.0)
+            with torch.no_grad():
+                exact = orig_ss_exp.__func__(cls, logits)
+            return smooth + (exact - smooth).detach()
+
         for mod, attr, _ in self._swin_targets:
             setattr(mod, attr, new_swin_core)
         for mod, attr, _ in self._q8_targets:
             setattr(mod, attr, new_q8)
+        vit_mod._approximate_exp = diff_vit_exp
+        setattr(self._ss_cls, "exponential", diff_ss_exp)
 
         try:
             if spec.kind == "PreBlock":
@@ -322,21 +362,24 @@ class StudentNRNet(nn.Module):
                 setattr(mod, attr, orig)
             for mod, attr, orig in self._q8_targets:
                 setattr(mod, attr, orig)
+            vit_mod._approximate_exp = orig_vit_exp
+            setattr(self._ss_cls, "exponential", orig_ss_exp)
 
     def forward(self, image: torch.Tensor, history: torch.Tensor | None = None, seed: int = 0) -> torch.Tensor:
         """Forward pass on [1, 3, H, W] (H, W divisible by 64) -> [1, 3, H, W] in [0, 1]."""
         outputs: dict[int, object] = {}
+        prev_kind = None
         for spec, layer in zip(self.plan, self.layers):
             i = spec.index
             skip = self.skip_source[i]
             skip_val = None if skip is None else outputs[skip]
             prev = outputs[i - 1] if i > 0 else None
             if isinstance(prev, tuple) and spec.kind != "SplitFfwdProj":
-                prev = prev[0]
+                # SplitProjPool returns (projection_1_32, pooled_1_64); SplitFinalHead wants pooled (tuple[1])!
+                prev = prev[1] if prev_kind == "SplitProjPool" else prev[0]
 
             if self.grad_checkpoint and self.training:
-                # Only checkpoint tensor-returning layers (PreBlock/Down return tuples)
-                if spec.kind not in ("PreBlock", "SwinDown", "SplitProjPool"):
+                if not isinstance(prev, tuple) and spec.kind not in ("PreBlock", "SwinDown", "SplitProjPool", "SplitFfwd"):
                     out = grad_ckpt(
                         self._run_layer, spec, layer, prev, skip_val, image, history, seed,
                         use_reentrant=False,
@@ -346,6 +389,7 @@ class StudentNRNet(nn.Module):
             else:
                 out = self._run_layer(spec, layer, prev, skip_val, image, history, seed)
             outputs[i] = out
+            prev_kind = spec.kind
 
         final = outputs[len(self.plan) - 1]
         if isinstance(final, tuple):

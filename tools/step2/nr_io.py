@@ -96,6 +96,18 @@ def _deswizzle_vit_qkv(blob: bytes) -> bytes:
     return np.ascontiguousarray(arr.transpose(2, 1, 3, 9, 4, 5, 6, 0, 10, 11, 7, 8, 12)).tobytes()
 
 
+def swizzle_vit_qkv(header_128: bytes, qkv_e4m3: bytes) -> bytes:
+    """Exact inverse of _deswizzle_vit_qkv: pack [3, 1024, 1024] E4M3 back with its 128-byte header."""
+    assert len(header_128) == 128 and len(qkv_e4m3) == 3 * 1024 * 1024
+    arr = np.frombuffer(qkv_e4m3, dtype=np.uint8).reshape(
+        3, 32, 2, 2, 2, 2, 2, 32, 2, 2, 2, 2, 2
+    )
+    packed = np.ascontiguousarray(arr.transpose(7, 1, 0, 2, 4, 5, 6, 10, 11, 3, 8, 9, 12)).tobytes()
+    out = header_128 + packed
+    assert _deswizzle_vit_qkv(out) == qkv_e4m3
+    return out
+
+
 def load_nrmodel_as_weights(pack_path: str | Path, network: str = "small"):
     """Load an NRMODEL1 .bin pack directly into dlssnr.weights.Weights."""
     from dlssnr.weights import Weights
